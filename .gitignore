@@ -29,6 +29,7 @@ core_*
 htsim/sim/datacenter/core_*
 *.err
 prompt.txt
+agent_context/
 
 # Experiment definitions, generated artifacts, and workloads are intentionally version-visible.
 /experiments/
