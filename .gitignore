@@ -34,3 +34,5 @@ prompt.txt
 /experiments/
 !workload/
 !workload/**
+/workload/exp10s/*
+!/workload/exp10s/metadata_recover.py
