@@ -34,8 +34,12 @@ public:
         const std::map<MessageletKey, RoutingDemandPolicy::Ready>& pending) const = 0;
 };
 
+// incremental selects an equivalent implementation of global_slack_online
+// that updates estimates from progress/FCT changes instead of recomputing
+// weak components. It requires non-decreasing query times and identical GRA
+// progress views at each query (the simulator's ideal sharing).
 std::unique_ptr<RoutingPriorityStrategy> makeRoutingPriorityStrategy(
     const std::string& strategy, const GraStaticGraph& graph,
-    std::shared_ptr<const OnlineFctPredictor> predictor = nullptr);
+    std::shared_ptr<const OnlineFctPredictor> predictor = nullptr, bool incremental = false);
 
 #endif

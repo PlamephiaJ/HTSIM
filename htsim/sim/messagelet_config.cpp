@@ -87,6 +87,7 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
     }
     readOptional(tree, "scheduling.priority_dequeue", config.scheduling.priority_dequeue, filename);
     readOptional(tree, "logging.trace_decisions", config.logging.trace_decisions, filename);
+    readOptional(tree, "estimation.implementation", config.estimation.implementation, filename);
 
     if (schema_version != kSchemaVersion) {
         throw std::runtime_error("Unsupported messagelet config schema_version " +
@@ -102,6 +103,8 @@ void MessageletConfig::validate() const {
         routing.soft_claim.priority != "join_slack" &&
         routing.soft_claim.priority != "dag_downstream")
         throw std::invalid_argument("Unsupported soft claim priority '" + routing.soft_claim.priority + "'");
+    if (estimation.implementation != "full" && estimation.implementation != "incremental")
+        throw std::invalid_argument("Unsupported estimation implementation '" + estimation.implementation + "'");
     if (routing.soft_claim.policy != "dag_priority")
         throw std::invalid_argument("Unsupported soft claim policy '" + routing.soft_claim.policy + "'");
     if (routing.soft_claim.enabled &&

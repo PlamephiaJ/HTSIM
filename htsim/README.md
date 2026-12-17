@@ -523,7 +523,7 @@ Build and validate:
 
 ```bash
 cmake -S htsim/sim -B htsim/sim/build -DENABLE_NETWORK_DECISION_TESTS=ON
-cmake --build htsim/sim/build --target htsim_uec_df network_decision_test soft_claim_test routing_priority_test online_fct_predictor_test gra_static_graph_test gra_execution_progress_test -j 4
+cmake --build htsim/sim/build --target htsim_uec_df network_decision_test soft_claim_test routing_priority_test incremental_slack_test online_fct_predictor_test gra_static_graph_test gra_execution_progress_test -j 4
 ctest --test-dir htsim/sim/build --output-on-failure
 python3 -m unittest discover -s tests -p test_entry_switch_routing.py -v
 python3 -m unittest discover -s tests -p test_gra_start_dependencies.py -v
@@ -719,6 +719,35 @@ checks with
 from the repository root. They run the existing 60-flow collective workload,
 reconstruct predictions from UEC FCT logs, check fallback and dynamic tails,
 and verify that delayed GOAL RECV readiness does not enter network FCT history.
+
+#### Incremental estimation (`estimation.implementation`)
+
+`global_slack_online` uses the incremental implementation by default: it keeps
+the same estimates up to date from progress and FCT changes instead of
+recomputing every weak component whose progress changed. Set
+`"estimation": {"implementation": "full"}` to select the frozen Exp9
+implementation, e.g. to reproduce archived Exp9 results bit for bit. The setting
+applies to both priority dequeue and Soft Claim; other priority strategies have
+a single implementation and ignore it.
+
+- Forward ETA is held per event as `eta(t) = max(B, t + A)`, so a clock advance
+  alone needs no work. Changes propagate in topological order only while an
+  event's function on `t >= now` changes; a `B` dominated by `now + A` is dropped,
+  which is exact because query times never decrease.
+- Backward tails propagate only into events a query can still read. Propagation
+  stops at closed events (confirmed, with every predecessor closed).
+- Work is seeded from each progress view's confirmation log and the predictor's
+  observation log (the completed flow's history window, and SEND START horizon
+  switches). The whole graph is visited only at startup.
+
+Results equal the full implementation up to floating-point reassociation of
+`t + sum(costs)` (about 1e-13 ns). Such differences can break exact priority ties
+differently and so change packet order. The estimator throws `std::logic_error`
+if a query time decreases, if a completion becomes visible after the query time,
+or if the queried GRA view lacks a confirmation another view already supplied.
+The simulator's instantaneous progress sharing satisfies all three.
+`incremental_slack_test` compares both implementations on random multi-DAG
+graphs with out-of-order progress, FCT observations and alternating views.
 
 #### Nearest-Join slack (`priority: "join_slack"`)
 

@@ -37,6 +37,10 @@ public:
     std::optional<uint64_t> eventTime(EventKey key) const;
     std::optional<uint64_t> indexedTime(size_t index) const { return _times[index]; }
     uint64_t componentVersion(size_t index) const { return _component_versions[index]; }
+    // Event indices in the order this view confirmed them. Each event appears once.
+    const std::vector<size_t>& confirmationLog() const { return _log; }
+    // Distinguishes views for consumers that keep a cursor into the log.
+    uint64_t serial() const { return _serial; }
     const GraStaticGraph& graph() const { return *_graph; }
     uint64_t lastVersion(uint32_t rank) const;
     size_t pendingReports(uint32_t rank) const;
@@ -55,6 +59,8 @@ private:
     std::vector<std::optional<uint64_t>> _times;
     std::vector<uint64_t> _component_versions;
     std::shared_ptr<ConfirmationVersions> _versions;
+    std::vector<size_t> _log;
+    uint64_t _serial;
 };
 
 #endif

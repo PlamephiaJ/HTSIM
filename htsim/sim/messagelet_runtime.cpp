@@ -291,7 +291,8 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
         if (_config.routing.soft_claim.priority == "global_slack_online")
             _fct_predictor = std::make_shared<OnlineFctPredictor>(topology->groupRoutingAgent(0).staticGraph());
         const std::shared_ptr<const RoutingPriorityStrategy> priority = makeRoutingPriorityStrategy(
-            _config.routing.soft_claim.priority, topology->groupRoutingAgent(0).staticGraph(), _fct_predictor);
+            _config.routing.soft_claim.priority, topology->groupRoutingAgent(0).staticGraph(), _fct_predictor,
+            _config.estimation.incremental() && _config.routing.soft_claim.priority == "global_slack_online");
         for (uint32_t group = 0; group < topology->get_no_groups(); ++group) {
             auto& gra = topology->groupRoutingAgent(group);
             if (_config.routing.soft_claim.enabled)

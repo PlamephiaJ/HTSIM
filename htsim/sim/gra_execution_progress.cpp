@@ -8,6 +8,8 @@
 GraExecutionProgress::GraExecutionProgress(std::shared_ptr<const GraStaticGraph> graph,
     std::shared_ptr<ConfirmationVersions> versions)
     : _graph(std::move(graph)) {
+    static std::atomic<uint64_t> serials{0};
+    _serial = serials.fetch_add(1, std::memory_order_relaxed);
     if (!_graph) throw std::invalid_argument("GRA progress requires a static graph");
     _times.resize(_graph->eventOrder().size());
     _component_versions.resize(_graph->componentCount());
@@ -52,6 +54,7 @@ void GraExecutionProgress::apply(const GraProgressReport& report) {
     const auto component = _graph->eventComponent(index);
     _confirmed.emplace(*key, report.event_time_ns);
     _times[index] = report.event_time_ns;
+    _log.push_back(index);
     auto& version = _component_versions[component];
     version = _versions->advance(component, version, index, report.event_time_ns);
 }

@@ -47,6 +47,8 @@ bool OnlineFctPredictor::observeCompletion(Flow flow, uint64_t start_ps, uint64_
     if (history.recent.size() > window_size) history.recent.pop_front();
     history.lifetime.add(sample.fct_ns);
     history.latest_visible_ns = std::max(history.latest_visible_ns, sample.visible_ns);
+    _latest_visible_ns = std::max(_latest_visible_ns, sample.visible_ns);
+    _observations.push_back(index);
     for (const auto component : history.components) {
         auto& state = _components[component];
         ++state.revision;

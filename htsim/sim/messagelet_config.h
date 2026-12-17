@@ -49,6 +49,15 @@ struct MessageletConfig {
         bool priority_dequeue = false;
     } scheduling;
 
+    struct EstimationSettings {
+        // "incremental" (default) maintains global_slack_online estimates from
+        // progress/FCT changes; "full" recomputes changed weak components, as
+        // the frozen Exp9 implementation did. Other priority strategies have
+        // only their original implementation and ignore this setting.
+        std::string implementation = "incremental";
+        bool incremental() const { return implementation == "incremental"; }
+    } estimation;
+
     static MessageletConfig loadFromFile(const std::string& filename);
     static const char* granularityName(Granularity granularity);
     void validate() const;

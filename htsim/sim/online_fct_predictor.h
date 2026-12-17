@@ -30,6 +30,12 @@ public:
     struct ComponentHistory { uint64_t revision = 0, latest_visible_ns = 0; };
     const ComponentHistory& componentHistory(size_t component) const { return _components[component]; }
     const GraStaticGraph& graph() const { return _graph; }
+    size_t flowCount() const { return _flow_info.size(); }
+    // Flow indices in the order their completions were accepted.
+    const std::vector<size_t>& observationLog() const { return _observations; }
+    // Every flow whose prediction reads the same history window, including itself.
+    const std::vector<size_t>& windowFlows(size_t index) const { return _history[_flow_info[index].window].flows; }
+    uint64_t latestVisibleNs() const { return _latest_visible_ns; }
 
 private:
     using WindowKey = std::tuple<uint64_t, uint64_t, std::optional<uint64_t>>; // DAG, collective, position
@@ -57,6 +63,8 @@ private:
     // Retain actual FCT independently of window eviction; also deduplicates
     // network completions while GOAL FINISH may still be unconfirmed.
     std::vector<std::optional<Sample>> _completed;
+    std::vector<size_t> _observations;
+    uint64_t _latest_visible_ns = 0;
 };
 
 #endif
