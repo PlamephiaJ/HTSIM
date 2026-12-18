@@ -1,5 +1,6 @@
 #include "group_routing_agent.h"
 
+#include <cstdio>
 #include <stdexcept>
 #include <cmath>
 #include <iomanip>
@@ -9,6 +10,19 @@
 #include "data_collector.h"
 #include "dragonfly_source_route.h"
 #include "uecpacket.h"
+
+namespace {
+std::FILE* priority_history = nullptr;
+}
+
+void GroupRoutingAgent::openPriorityHistory(const std::string& path) {
+    if (priority_history) throw std::logic_error("Priority history is already open");
+    priority_history = std::fopen(path.c_str(), "w");
+    if (!priority_history) throw std::runtime_error("Cannot open priority history " + path);
+    std::fprintf(priority_history,
+        "time_ns,flow_id,collective_id,comm_position,fct_samples,nominal_fallback,service_priority\n");
+    std::fflush(priority_history);
+}
 
 const GraStaticGraph& GroupRoutingAgent::staticGraph() const {
     if (!_static_graph) throw std::logic_error("GRA static graph has not been initialized");
@@ -120,6 +134,17 @@ std::optional<long double> GroupRoutingAgent::servicePriority(Messagelet message
     const auto estimates = _priority_strategy->evaluate(executionProgress(), now_ns,
         {{messagelet, {messagelet, from, to, payload_bytes, flow->second}}});
     const auto& estimate = estimates.at(messagelet);
+    if (priority_history) {
+        // Online estimates only: the columns below are global_slack_online fields.
+        const auto field = [](const auto& value) { return value ? std::to_string(*value) : std::string(); };
+        std::fprintf(priority_history, "%llu,%llu,%s,%s,%s,%s,%.21Lg\n",
+            static_cast<unsigned long long>(now_ns), static_cast<unsigned long long>(messagelet.flow_id),
+            field(estimate.collective_id).c_str(), field(estimate.comm_position).c_str(),
+            field(estimate.fct_sample_count).c_str(),
+            estimate.nominal_fallback ? std::to_string(int(*estimate.nominal_fallback)).c_str() : "",
+            -estimate.relative_slack.value_or(0));
+        std::fflush(priority_history);
+    }
     if (estimate.scope == "completed") return std::nullopt;
     // Dynamic ordinal ranks only compare members of one READY snapshot.
     // Negated relative slack orders frozen scores across groups and commits.
@@ -343,7 +368,7 @@ void GroupRoutingAgent::admitted(Corridor c, const Packet& packet) {
 
 void GroupRoutingAgent::log(const char* action, Messagelet m, const Commitment& state,
                             uint64_t bytes, std::optional<uint64_t> seqno) const {
-    if (!_trace) return;
+    if (!_trace_events) return;
     auto* metric = htsim::DataCollector::get_instance().RegisterCsvMetric("gra_events",
         {"time_ps", "group", "version", "action", "transport_flow_id", "messagelet_index", "egress_switch",
          "remote_switch", "payload_bytes", "seqno", "remaining_messagelet_bytes", "remaining_corridor_bytes",

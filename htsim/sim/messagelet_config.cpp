@@ -87,6 +87,13 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
     }
     readOptional(tree, "scheduling.priority_dequeue", config.scheduling.priority_dequeue, filename);
     readOptional(tree, "logging.trace_decisions", config.logging.trace_decisions, filename);
+    if (tree.get_child_optional("logging.gra_events")) {
+        bool gra_events = false;
+        readOptional(tree, "logging.gra_events", gra_events, filename);
+        config.logging.gra_events = gra_events;
+    }
+    readOptional(tree, "logging.priority_history", config.logging.priority_history, filename);
+    readOptional(tree, "logging.queue_service", config.logging.queue_service, filename);
     readOptional(tree, "estimation.implementation", config.estimation.implementation, filename);
 
     if (schema_version != kSchemaVersion) {

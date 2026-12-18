@@ -75,6 +75,9 @@ public:
     void bindPacketOnce(Messagelet messagelet, uint64_t seqno, uint64_t payload_bytes);
     void admitted(Corridor corridor, const Packet& packet);
     void setTrace(bool enabled) { _trace = enabled; }
+    void setEventTrace(bool enabled) { _trace_events = enabled; }
+    // Append one CSV row per committed service priority to path (shared by all GRAs).
+    static void openPriorityHistory(const std::string& path);
 
 private:
     friend class DragonflyTopology;
@@ -85,6 +88,7 @@ private:
     DragonflyTopology& _topology;
     uint32_t _group;
     bool _trace = false;
+    bool _trace_events = false;
     uint64_t _version = 0;
     std::map<Corridor, Queue*> _queues;
     std::map<Corridor, uint64_t> _remaining;

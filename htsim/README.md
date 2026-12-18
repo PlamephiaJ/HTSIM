@@ -261,6 +261,20 @@ The placement must contain every workload rank exactly once. Dragonfly endpoints
 unique and within the selected topology. Omitting `-rank_placement` preserves the sequential
 mapping.
 
+The GOAL header decides what a placement rank is. Files with several NICs per
+rank (V1 node-level traces) use **unique-nic**: placement rank = `rank * nics + nic`,
+one HTSIM host per (rank, NIC). Files with one NIC per rank use **gpu-rank**:
+placement rank = GOAL rank. `-goal_rank_mapping unique-nic|gpu-rank` overrides
+the inference (default `auto`). `gpu-rank` on a multi-NIC file puts all NICs of
+a rank on one host, so they share its access link. In unique-nic mode both ends
+of a SEND use the SEND task's NIC index. This is rail-aligned addressing: the
+RECV task's own NIC index is used only for progress reports.
+
+`-end_time_us N` stops scheduling events after N µs of simulated time (default
+1000000; `0` = no limit). Long GOAL workloads need `0`. With a finite limit
+that is reached before GOAL completes, the GOAL loop keeps spinning after the
+event list empties, so the process never exits.
+
 #### Spritz Source Routing
 
 The Dragonfly and SlimFly binaries accept the Spritz artifact-style source load balancer flags when `-routing SOURCE` is selected:
@@ -719,6 +733,33 @@ checks with
 from the repository root. They run the existing 60-flow collective workload,
 reconstruct predictions from UEC FCT logs, check fallback and dynamic tails,
 and verify that delayed GOAL RECV readiness does not enter network FCT history.
+
+#### Measurement outputs (`logging`)
+
+All are off by default. Paths are relative to the working directory.
+
+```json
+"logging": {
+  "trace_decisions": true,
+  "gra_events": false,
+  "priority_history": "history.csv",
+  "queue_service": "queues.csv"
+}
+```
+
+- `gra_events` controls the per-packet `gra_events.csv`; unset, it follows
+  `trace_decisions`. CsvMetric keeps every row in memory until exit, so large
+  workloads should turn it off. `entry_decisions.csv` still follows
+  `trace_decisions`.
+- `priority_history` writes one row per committed service priority, flushed as
+  written: `time_ns,flow_id,collective_id,comm_position,fct_samples,nominal_fallback,service_priority`.
+  The middle columns are `global_slack_online` fields and are empty for other
+  strategies.
+- `queue_service` writes one row per queue at exit:
+  `queue,packets,bytes,multi_comm,mixed_priority,bypass`. These are
+  data-packet services, services with another COMM's data waiting, with a
+  waiting packet of a different service priority, and services that did not
+  pick the oldest waiting packet.
 
 #### Incremental estimation (`estimation.implementation`)
 

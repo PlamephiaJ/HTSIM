@@ -53,6 +53,8 @@ int main(int argc, char** argv) {
     std::string routing_config_file;
     std::string flow_metadata_file;
     std::string rank_placement_file;
+    uint32_t end_time = 1000000; // us; 0 = run until the event list empties
+    std::string goal_rank_mapping = "auto";
     mem_b cwnd_b = 0;
     mem_b queuesize = 88;  // Dragonfly default (1x BDP)
 
@@ -108,6 +110,17 @@ int main(int argc, char** argv) {
             i++;
         } else if (!strcmp(argv[i], "-flow_metadata")) {
             flow_metadata_file = argv[i + 1];
+            i++;
+        } else if (!strcmp(argv[i], "-end_time_us")) {
+            const auto value = std::stoull(argv[i + 1]);
+            if (value > UINT32_MAX) throw std::invalid_argument("-end_time_us exceeds 32 bits");
+            end_time = static_cast<uint32_t>(value);
+            i++;
+        } else if (!strcmp(argv[i], "-goal_rank_mapping")) {
+            goal_rank_mapping = argv[i + 1];
+            if (goal_rank_mapping != "auto" && goal_rank_mapping != "unique-nic" &&
+                goal_rank_mapping != "gpu-rank")
+                throw std::invalid_argument("-goal_rank_mapping must be auto, unique-nic or gpu-rank");
             i++;
         } else if (!strcmp(argv[i], "-rank_placement")) {
             rank_placement_file = argv[i + 1];
@@ -267,8 +280,6 @@ int main(int argc, char** argv) {
     mem_b ecn_low = 0.2 * queuesize;
     mem_b ecn_high = 0.8 * queuesize;
 
-    uint32_t end_time = 1000000;
-
     assert(trim_size >= 64 && trim_size <= (uint32_t)packet_size);
 
     Packet::set_packet_size(packet_size);
@@ -337,6 +348,10 @@ int main(int argc, char** argv) {
             (routing_strategy == DragonflySwitch::SOURCE || entry || goal_filename.empty())) {
             throw std::logic_error("Transparent runtime requires -goal and switch routing MINIMAL, VALIANT or UGAL_L");
         }
+        if (!config.logging.priority_history.empty())
+            GroupRoutingAgent::openPriorityHistory(config.logging.priority_history);
+        if (!config.logging.queue_service.empty())
+            CompositeQueue::enableServiceAudit(config.logging.queue_service);
         if (config.routing.network_decision != "none" &&
             ((routing_strategy != DragonflySwitch::SOURCE && !entry) || goal_filename.empty())) {
             throw std::logic_error("Messagelet network decision requires -routing SOURCE and -goal, or -routing ENTRY_SWITCH with runtime.routing_mode ENTRY_SWITCH");
@@ -388,6 +403,10 @@ int main(int argc, char** argv) {
     if (!goal_filename.empty()) {
         AtlahsDragonflyApi* api = new AtlahsDragonflyApi();
         api->setRankPlacementTopology(topo->get_p(), topo->get_a(), topo->get_no_groups());
+        if (goal_rank_mapping == "unique-nic")
+            api->forceGoalRankMapping(AtlahsHtsimApi::GoalRankMapping::UniqueNic);
+        else if (goal_rank_mapping == "gpu-rank")
+            api->forceGoalRankMapping(AtlahsHtsimApi::GoalRankMapping::GpuRank);
         if (!rank_placement_file.empty()) {
             api->loadRankPlacement(rank_placement_file);
         }

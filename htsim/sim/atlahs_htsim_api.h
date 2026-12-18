@@ -134,6 +134,9 @@ public:
     int getNumberNic() const { return number_nics; }
 
     void setGoalRankMapping(GoalRankMapping mapping) { goal_rank_mapping = mapping; }
+    // Overrides the layout inferred from the GOAL header. GpuRank on a file with
+    // several NICs per rank places all of a rank's NICs on one host (shared access).
+    void forceGoalRankMapping(GoalRankMapping mapping) { forced_rank_mapping = mapping; }
     GoalRankMapping getGoalRankMapping() const { return goal_rank_mapping; }
 
     void setGoalRankMappingFromBinaryHeader(uint32_t rank_count, int cpu_count, int nic_count) {
@@ -146,8 +149,8 @@ public:
         const bool looks_like_v2_gpu_rank =
             nic_count == 1 ||
             (nic_count == 2 && rank_count > static_cast<uint32_t>(nic_count) && cpu_count <= 8);
-        goal_rank_mapping =
-            looks_like_v2_gpu_rank ? GoalRankMapping::GpuRank : GoalRankMapping::UniqueNic;
+        goal_rank_mapping = forced_rank_mapping.value_or(
+            looks_like_v2_gpu_rank ? GoalRankMapping::GpuRank : GoalRankMapping::UniqueNic);
 
         if (rank_placement) {
             const uint64_t effective_rank_count =
@@ -245,6 +248,7 @@ private:
     // LGS Specific
     int number_nics = 1;
     GoalRankMapping goal_rank_mapping = GoalRankMapping::GpuRank;
+    std::optional<GoalRankMapping> forced_rank_mapping;
     std::optional<RankPlacement> rank_placement;
     uint32_t placement_hosts_per_switch = 0;
     uint32_t placement_switches_per_group = 0;

@@ -43,6 +43,15 @@ struct MessageletConfig {
 
     struct LoggingSettings {
         bool trace_decisions = false;
+        // Per-packet gra_events.csv. Unset follows trace_decisions. Off is
+        // useful for large runs: CsvMetric keeps every row in memory until exit.
+        std::optional<bool> gra_events;
+        bool graEvents() const { return gra_events.value_or(trace_decisions); }
+        // Optional output files, relative to the working directory; empty = off.
+        // priority_history: one row per committed service priority, flushed as written.
+        std::string priority_history;
+        // queue_service: per queue data-service counts, written at exit.
+        std::string queue_service;
     } logging;
 
     struct SchedulingSettings {

@@ -299,6 +299,7 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
                 gra.setDemandPolicy(makeRoutingDemandPolicy(_config.routing.soft_claim.policy),
                                     _config.routing.commitment_alpha);
             gra.setTrace(_config.logging.trace_decisions);
+            gra.setEventTrace(_config.logging.graEvents());
             gra.setPriorityStrategy(priority);
         }
     }
@@ -350,6 +351,7 @@ uint32_t MessageletRuntime::pathIdForMessagelet(const UecSrc& source,
     auto& topology = *_goal_runtime.getDragonflyTopology();
     auto& gra = topology.groupRoutingAgent(topology.get_host_switch(state.from) / topology.get_a());
     gra.setTrace(_config.logging.trace_decisions);
+    gra.setEventTrace(_config.logging.graEvents());
     const auto corridor = DragonflySwitch::get_routing_strategy() == DragonflySwitch::SOURCE ?
         gra.corridorForRoute(state.from, state.to, route.path_id) : std::nullopt;
     const uint64_t mtu = Packet::data_packet_size();

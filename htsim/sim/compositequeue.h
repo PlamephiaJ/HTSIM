@@ -124,6 +124,13 @@ private:
     void enqueueData(Packet* packet);
     void beginDataService();
     void traceCrossDagService(const Packet& selected);
+    void auditService(const Packet& selected);
+public:
+    // Count data-packet services per queue and write them to path at exit:
+    // packets, bytes, services with another COMM waiting, with a different
+    // service priority waiting, and services that bypassed the oldest packet.
+    static void enableServiceAudit(const std::string& path);
+private:
     bool canReplaceNewestData(mem_b size) const;
     Packet* evictNewestData();
 };

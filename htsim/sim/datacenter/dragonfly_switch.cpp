@@ -298,6 +298,7 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
         throw std::logic_error("Invalid entry messagelet metadata");
     auto& gra = _topo->groupRoutingAgent(_id / _a);
     gra.setTrace(_entry_config.logging.trace_decisions);
+    gra.setEventTrace(_entry_config.logging.graEvents());
     auto found = _entry_routes.find(info.key);
     if (found == _entry_routes.end()) {
         if (!_entry_decision)

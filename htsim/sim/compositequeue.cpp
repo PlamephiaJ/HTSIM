@@ -93,7 +93,60 @@ void CompositeQueue::beginDataService() {
     eventlist().sourceIsPendingRel(*this, drainTime(packet));
 }
 
+namespace {
+struct ServiceAudit {
+    struct Stats { uint64_t packets = 0, bytes = 0, multi = 0, mixed = 0, bypass = 0; };
+    std::string path;
+    std::map<std::string, Stats> queues;
+    ~ServiceAudit() {
+        if (path.empty()) return;
+        std::FILE* out = std::fopen(path.c_str(), "w");
+        if (!out) return;
+        std::fprintf(out, "queue,packets,bytes,multi_comm,mixed_priority,bypass\n");
+        for (const auto& [name, s] : queues)
+            std::fprintf(out, "%s,%llu,%llu,%llu,%llu,%llu\n", name.c_str(), (unsigned long long)s.packets,
+                         (unsigned long long)s.bytes, (unsigned long long)s.multi,
+                         (unsigned long long)s.mixed, (unsigned long long)s.bypass);
+        std::fclose(out);
+    }
+};
+ServiceAudit service_audit;
+}
+
+void CompositeQueue::enableServiceAudit(const std::string& path) {
+    if (path.empty()) throw std::invalid_argument("Empty queue service audit path");
+    service_audit.path = path;
+}
+
+void CompositeQueue::auditService(const Packet& selected) {
+    if (service_audit.path.empty() || selected.type() != UECDATA) return;
+    auto& row = service_audit.queues[_name];
+    ++row.packets;
+    row.bytes += selected.size();
+    const auto& winner = static_cast<const UecDataPacket&>(selected);
+    bool other = false, mixed = false;
+    const auto inspect = [&](const Packet* packet) {
+        if (packet->type() != UECDATA || packet->flow_id() == selected.flow_id()) return;
+        other = true;
+        const auto& candidate = static_cast<const UecDataPacket&>(*packet);
+        mixed |= winner.service_priority() && candidate.service_priority() &&
+                 *winner.service_priority() != *candidate.service_priority();
+    };
+    if (_priority_data) {
+        row.bypass += _priority_data->arrivals.begin()->second->second != &selected;
+        for (const auto& entry : _priority_data->arrivals) {
+            inspect(entry.second->second);
+            if (mixed) break;
+        }
+    } else {
+        for (int i = 1; i < _enqueued_low.size() && !other; ++i) inspect(_enqueued_low.atArrival(i));
+    }
+    row.multi += other;
+    row.mixed += mixed;
+}
+
 void CompositeQueue::traceCrossDagService(const Packet& selected) {
+    auditService(selected);
     static const bool enabled = [] {
         const char* setting = std::getenv("HTSIM_TRACE_CROSS_DAG_SERVICE");
         return setting && std::string(setting) == "1";
