@@ -1497,7 +1497,7 @@ void UecSrc::update_base_rtt(simtime_picosec raw_rtt){
     if (_base_rtt > raw_rtt) {
         _base_rtt = raw_rtt;
         _bdp = timeAsUs(raw_rtt) * _nic.linkspeed() / 8000000; 
-        _maxwnd = 1.5 * _bdp;
+        _maxwnd = max<mem_b>(1.5 * _bdp, _min_cwnd);  // cwnd must fit one packet
         
         if (UecSrc::_debug)
             cout << "Reinit BDP and MAXWND to "  << _bdp << " " << _maxwnd << " in pkts " << _maxwnd/_mtu << endl;
@@ -1672,7 +1672,11 @@ void UecSrc::processNack(const UecNackPacket& pkt) {
     simtime_picosec send_time = i->second.send_time;
     simtime_picosec raw_rtt = eventlist().now() - send_time;
 
-    if (update_base_rtt_on_nack) {
+    // A NACK does not say which copy of a retransmitted packet was trimmed, and
+    // send_time is that of the latest copy: only a never-retransmitted packet
+    // gives an unambiguous sample for the (monotonically decreasing) base RTT.
+    const auto rtx_count = _rtx_times.find(seqno);
+    if (update_base_rtt_on_nack && rtx_count != _rtx_times.end() && rtx_count->second == 0) {
         update_base_rtt(raw_rtt);
     }
     
