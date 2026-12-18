@@ -125,10 +125,12 @@ private:
     void beginDataService();
     void traceCrossDagService(const Packet& selected);
     void auditService(const Packet& selected);
+    void auditLoss(const Packet& packet, bool dropped);
 public:
     // Count data-packet services per queue and write them to path at exit:
     // packets, bytes, services with another COMM waiting, with a different
-    // service priority waiting, and services that bypassed the oldest packet.
+    // service priority waiting, services that bypassed the oldest packet, data
+    // packets trimmed or dropped on overflow, and services of retransmissions.
     static void enableServiceAudit(const std::string& path);
 private:
     bool canReplaceNewestData(mem_b size) const;

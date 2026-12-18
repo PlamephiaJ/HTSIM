@@ -95,18 +95,20 @@ void CompositeQueue::beginDataService() {
 
 namespace {
 struct ServiceAudit {
-    struct Stats { uint64_t packets = 0, bytes = 0, multi = 0, mixed = 0, bypass = 0; };
+    struct Stats { uint64_t packets = 0, bytes = 0, multi = 0, mixed = 0, bypass = 0, trimmed = 0, dropped = 0, rtx_packets = 0, rtx_bytes = 0; };
     std::string path;
     std::map<std::string, Stats> queues;
     ~ServiceAudit() {
         if (path.empty()) return;
         std::FILE* out = std::fopen(path.c_str(), "w");
         if (!out) return;
-        std::fprintf(out, "queue,packets,bytes,multi_comm,mixed_priority,bypass\n");
+        std::fprintf(out, "queue,packets,bytes,multi_comm,mixed_priority,bypass,trimmed,dropped,rtx_packets,rtx_bytes\n");
         for (const auto& [name, s] : queues)
-            std::fprintf(out, "%s,%llu,%llu,%llu,%llu,%llu\n", name.c_str(), (unsigned long long)s.packets,
-                         (unsigned long long)s.bytes, (unsigned long long)s.multi,
-                         (unsigned long long)s.mixed, (unsigned long long)s.bypass);
+            std::fprintf(out, "%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", name.c_str(),
+                         (unsigned long long)s.packets, (unsigned long long)s.bytes, (unsigned long long)s.multi,
+                         (unsigned long long)s.mixed, (unsigned long long)s.bypass,
+                         (unsigned long long)s.trimmed, (unsigned long long)s.dropped,
+                         (unsigned long long)s.rtx_packets, (unsigned long long)s.rtx_bytes);
         std::fclose(out);
     }
 };
@@ -118,12 +120,22 @@ void CompositeQueue::enableServiceAudit(const std::string& path) {
     service_audit.path = path;
 }
 
+void CompositeQueue::auditLoss(const Packet& packet, bool dropped) {
+    if (service_audit.path.empty() || packet.type() != UECDATA) return;
+    auto& row = service_audit.queues[_name];
+    ++(dropped ? row.dropped : row.trimmed);
+}
+
 void CompositeQueue::auditService(const Packet& selected) {
     if (service_audit.path.empty() || selected.type() != UECDATA) return;
     auto& row = service_audit.queues[_name];
     ++row.packets;
     row.bytes += selected.size();
     const auto& winner = static_cast<const UecDataPacket&>(selected);
+    if (winner.retransmitted()) {
+        ++row.rtx_packets;
+        row.rtx_bytes += selected.size();
+    }
     bool other = false, mixed = false;
     const auto inspect = [&](const Packet* packet) {
         if (packet->type() != UECDATA || packet->flow_id() == selected.flow_id()) return;
@@ -368,6 +380,7 @@ void CompositeQueue::receivePacket(Packet& pkt)
                 if (_logger) _logger->logQueue(*this, QueueLogger::PKT_UNQUEUE, *booted_pkt);
 
                 if (_disable_trim) {
+                    auditLoss(*booted_pkt, true);
                     booted_pkt->free();
                     _num_drops++;
                     cout << "A [ " << _enqueued_low.size() << " " << _enqueued_high.size() << " ] DROP "
@@ -375,6 +388,7 @@ void CompositeQueue::receivePacket(Packet& pkt)
                 } else {
                     // cout << "A [ " << _enqueued_low.size() << " " << _enqueued_high.size() << " ] STRIP" << endl;
                     // cout << "booted_pkt->size(): " << booted_pkt->size();
+                    auditLoss(*booted_pkt, false);
                     booted_pkt->strip_payload(_trim_size);
                     // cout << "CQ trim at " << _nodename << endl;
                     _num_stripped++;
@@ -439,12 +453,14 @@ void CompositeQueue::receivePacket(Packet& pkt)
                          << str() << " pathid " <<pkt.pathid()<< " queueid " << _queue_id
                          << " size " << pkt.size() << endl;
                 }
+                auditLoss(pkt, true);
                 pkt.free();
                 _num_drops++;
                 return;
             }
             //strip packet the arriving packet - low priority queue is full
             //cout << "B [ " << _enqueued_low.size() << " " << _enqueued_high.size() << " ] STRIP" << endl;
+            auditLoss(pkt, false);
             pkt.strip_payload(_trim_size);
             //cout << "CQ trim at " << _nodename << endl;
             _num_stripped++;

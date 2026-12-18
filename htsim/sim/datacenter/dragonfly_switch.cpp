@@ -39,6 +39,7 @@ DragonflySwitch::DragonflySwitch(EventList& event_list,
     _pipe = new CallbackPipe(delay, event_list, this);
 
     _generator = std::mt19937(_routing_seed);
+    _egress_generator = std::mt19937(_routing_seed + 1000003u * (id + 1));
     _dist_a = std::uniform_int_distribution<>(0, _a - 1);
     _dist_h = std::uniform_int_distribution<>(0, _h - 1);
 
@@ -278,6 +279,78 @@ DragonflySwitch::UgalDecision DragonflySwitch::ugalDecision(uint32_t src_switch,
     return decision;
 }
 
+DragonflySwitch::UgalDecision DragonflySwitch::egressUgalDecision(uint32_t src_switch,
+                                                                uint32_t dst_switch,
+                                                                const PressureQuery& pressure,
+                                                                uint32_t candidates) {
+    const uint32_t group = src_switch / _a;
+    if (_id != src_switch || !pressure || candidates == 0 || dst_switch / _a == group)
+        throw std::logic_error("Egress-aware UGAL needs the source switch, a pressure query, "
+                               "candidates > 0 and an inter-group destination");
+    auto hops_from = [&](uint32_t sw) {
+        uint32_t hops = 0;
+        while (sw != dst_switch) {
+            sw = get_next_switch_minimal(sw, dst_switch);
+            ++hops;
+        }
+        return hops;
+    };
+    UgalDecision decision;
+    decision.next_min = get_next_switch_minimal(src_switch, dst_switch);
+    const uint32_t min_second = decision.next_min == dst_switch ? 0 :
+        get_next_switch_minimal(decision.next_min, dst_switch);
+    const std::pair<uint32_t, uint32_t> min_egress = decision.next_min / _a == group ?
+        std::make_pair(decision.next_min, min_second) : std::make_pair(src_switch, decision.next_min);
+    decision.h_min = hops_from(src_switch);
+
+    struct Candidate { uint32_t first, second, hops; };
+    std::vector<Candidate> all;
+    for (uint32_t egress = group * _a; egress < (group + 1) * _a; ++egress) {
+        for (uint32_t link = 0; link < _h; ++link) {
+            const uint32_t remote = _topo->get_target_switch(egress, link);
+            if (std::make_pair(egress, remote) == min_egress) continue;
+            if (egress == src_switch) {
+                all.push_back({remote, remote == dst_switch ? 0 : get_next_switch_minimal(remote, dst_switch),
+                               1 + hops_from(remote)});
+            } else {
+                all.push_back({egress, remote, 2 + hops_from(remote)});
+            }
+        }
+    }
+    decision.next_switch = decision.next_min;
+    decision.second_switch = min_second;
+    if (all.empty()) return decision;
+    // Partial Fisher-Yates: the first `count` entries are a uniform sample.
+    const auto count = std::min<size_t>(candidates, all.size());
+    if (count < all.size()) {
+        for (size_t i = 0; i < count; ++i) {
+            std::uniform_int_distribution<size_t> pick(i, all.size() - 1);
+            std::swap(all[i], all[pick(_egress_generator)]);
+        }
+    }
+    const double cost_min = pressure(decision.next_min, min_second) * decision.h_min;
+    size_t best = 0;
+    double best_cost = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const double cost = pressure(all[i].first, all[i].second) * all[i].hops;
+        if (i == 0 || cost < best_cost) {
+            best = i;
+            best_cost = cost;
+        }
+    }
+    decision.compared = true;
+    decision.candidates = count;
+    decision.val_index = best + 1;
+    decision.next_val = all[best].first;
+    decision.h_val = all[best].hops;
+    decision.use_valiant = cost_min > best_cost;
+    if (decision.use_valiant) {
+        decision.next_switch = all[best].first;
+        decision.second_switch = all[best].second;
+    }
+    return decision;
+}
+
 DragonflySwitch::UgalDecision DragonflySwitch::previewUgalDecision(
     uint32_t src_switch, uint32_t dst_switch, const PressureQuery& pressure) {
     const auto saved = _generator;
@@ -304,7 +377,8 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
         if (!_entry_decision)
             _entry_decision = makeNetworkDecision(_entry_config.routing.network_decision,
                                                  _entry_config.routing.commitment_alpha,
-                                                 _entry_config.routing.soft_claim.beta);
+                                                 _entry_config.routing.soft_claim.beta,
+                                                 _entry_config.routing.valiant_candidates);
         NetworkRoute route;
         if (_entry_decision) {
             route = _entry_decision->decide({*_topo, packet.src(), packet.dst(), 0,

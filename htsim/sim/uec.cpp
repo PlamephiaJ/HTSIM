@@ -3,6 +3,8 @@
 #include <math.h>
 #include <cstdlib>
 #include <cstdint>
+#include <cstdio>
+#include <stdexcept>
 #include <fstream>
 #include <sstream>
 #include "circular_buffer.h"
@@ -873,7 +875,35 @@ void UecSrc::logFlowCompletionMetric() {
     });
 }
 
+namespace {
+struct RetransmissionLog {
+    std::FILE* file = nullptr;
+    ~RetransmissionLog() { if (file) std::fclose(file); }
+} retransmission_log;
+}
+
+void UecSrc::enableRetransmissionLog(const std::string& path) {
+    if (retransmission_log.file) throw std::logic_error("Retransmission log is already open");
+    retransmission_log.file = std::fopen(path.c_str(), "w");
+    if (!retransmission_log.file) throw std::runtime_error("Cannot open retransmission log " + path);
+    std::fprintf(retransmission_log.file, "transport_flow_id,src_host,dst_host,flow_bytes,start_ps,end_ps,"
+        "new_pkts,rtx_pkts,rtx_nack,rtx_rto,rtx_sleek,rto_fires,nacks_received,sink_duplicates,sink_trimmed\n");
+}
+
+void UecSrc::logRetransmissions() {
+    if (!retransmission_log.file) return;
+    const uint64_t duplicates = _sink ? _sink->stats().duplicates : 0;
+    const uint64_t trimmed = _sink ? _sink->stats().trimmed : 0;
+    std::fprintf(retransmission_log.file, "%llu,%u,%u,%lld,%llu,%llu,%d,%d,%u,%u,%u,%u,%d,%llu,%llu\n",
+        (unsigned long long)_flow.flow_id(), _srcaddr, _dstaddr, (long long)_flow_size,
+        (unsigned long long)_flow_start_time, (unsigned long long)eventlist().now(),
+        _stats.new_pkts_sent, _stats.rtx_pkts_sent, _rtx_nack, _rtx_rto, _rtx_sleek, _rto_fires,
+        _stats.nacks_received, (unsigned long long)duplicates, (unsigned long long)trimmed);
+    std::fflush(retransmission_log.file);
+}
+
 void UecSrc::reportFlowCompletion() {
+    logRetransmissions();
     logFlowCompletionMetric();
     // Online observations come from transport completion, independently of
     // metric export and GOAL's later matched SEND/RECV FINISH notification.
@@ -1610,6 +1640,7 @@ void UecSrc::runSleek(uint32_t ooo, UecBasePacket::seq_t cum_ack) {
         // _send_times.erase(send_time);
         delFromSendTimes(send_time, rtx_seqno);
         _highest_rtx_sent = seqno+1;
+        ++_rtx_sleek;
         queueForRtx(seqno, pkt_size);
 
         if (send_time == _rto_send_time)
@@ -1706,6 +1737,7 @@ void UecSrc::processNack(const UecNackPacket& pkt) {
     delFromSendTimes(send_time, seqno);
 
     stopSpeculating();
+    ++_rtx_nack;
     queueForRtx(seqno, pkt_size);
 
     if (send_time == _rto_send_time) {
@@ -2508,6 +2540,7 @@ void UecSrc::recalculateRTO() {
 void UecSrc::rtxTimerExpired() {
     assert(eventlist().now() == _rtx_timeout);
     clearRTO();
+    ++_rto_fires;
 
     auto first_entry = _send_times.begin();
     assert(first_entry != _send_times.end());
@@ -2563,6 +2596,7 @@ void UecSrc::rtxTimerExpired() {
         // we're waiting.
         stopSpeculating();  
 
+        ++_rtx_rto;
         queueForRtx(seqno, pkt_size);
 
         if (_receiver_based_cc) {
@@ -2575,6 +2609,7 @@ void UecSrc::rtxTimerExpired() {
     }
 
     // there's no queue, so maybe we could just resend now?
+    ++_rtx_rto;
     queueForRtx(seqno, pkt_size);
 
     if (_sender_based_cc) {

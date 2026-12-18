@@ -50,7 +50,12 @@ NetworkRoute UgalLNetworkDecision::decide(const NetworkDecisionContext& context)
             return state.q_bytes + _alpha * state.r_bytes + _beta * claim;
         };
     }
-    const auto decision = source->ugalDecision(src_switch, dst_switch, pressure);
+    const auto decision = _valiant_candidates && pressure ?
+        source->egressUgalDecision(src_switch, dst_switch, pressure, _valiant_candidates) :
+        source->ugalDecision(src_switch, dst_switch, pressure);
+    if (_valiant_candidates) route.log_info.emplace("valiant_candidates", std::to_string(decision.candidates));
+    // Observations and claims follow pressure-call order: minimal first, then candidates.
+    const size_t val = decision.val_index ? decision.val_index : 1;
     route.path_id = (decision.next_switch << 16) | decision.second_switch;
     route.description = decision.use_valiant ? "valiant" : "minimum";
     route.log_info.emplace("hop_one_switch", std::to_string(decision.next_switch));
@@ -81,22 +86,23 @@ NetworkRoute UgalLNetworkDecision::decide(const NetworkDecisionContext& context)
     }
     if (decision.compared) {
         const uint64_t q_min = observations.empty() ? decision.q_min : observations.at(0).q_bytes;
-        const uint64_t q_val = observations.empty() ? decision.q_val : observations.at(1).q_bytes;
+        const uint64_t q_val = observations.empty() ? decision.q_val : observations.at(val).q_bytes;
         const uint64_t r_min = observations.empty() ? 0 : observations.at(0).r_bytes;
-        const uint64_t r_val = observations.empty() ? 0 : observations.at(1).r_bytes;
+        const uint64_t r_val = observations.empty() ? 0 : observations.at(val).r_bytes;
         route.log_info.emplace("q_min_bytes", std::to_string(q_min));
         route.log_info.emplace("q_val_bytes", std::to_string(q_val));
         route.log_info.emplace("r_min_bytes", std::to_string(r_min));
         route.log_info.emplace("r_val_bytes", std::to_string(r_val));
         const uint64_t s_min = claims.empty() ? 0 : claims.at(0);
-        const uint64_t s_val = claims.empty() ? 0 : claims.at(1);
+        const uint64_t s_val = claims.empty() ? 0 : claims.at(val);
         if (gra.demandPolicy()) {
             route.log_info.emplace("soft_claim_min_bytes", std::to_string(s_min));
             route.log_info.emplace("soft_claim_val_bytes", std::to_string(s_val));
         }
         route.log_info.emplace("pressure_min", number(q_min + (_commitment_aware ? _alpha * r_min : 0) + _beta * s_min));
         route.log_info.emplace("pressure_val", number(q_val + (_commitment_aware ? _alpha * r_val : 0) + _beta * s_val));
-        for (size_t i = 0; i < observations.size(); ++i) {
+        for (size_t i : {size_t{0}, val}) {
+            if (i >= observations.size()) continue;
             const std::string prefix = i == 0 ? "min_" : "val_";
             route.log_info.emplace(prefix + "egress_switch", std::to_string(observations[i].corridor.first));
             route.log_info.emplace(prefix + "remote_switch", std::to_string(observations[i].corridor.second));
@@ -108,7 +114,10 @@ NetworkRoute UgalLNetworkDecision::decide(const NetworkDecisionContext& context)
 }
 
 std::unique_ptr<NetworkDecision> makeNetworkDecision(const std::string& strategy, double alpha,
-                                                    std::optional<double> beta) {
+                                                    std::optional<double> beta,
+                                                    uint32_t valiant_candidates) {
+    if (valiant_candidates && strategy != "commitment_aware_ugal")
+        throw std::invalid_argument("valiant_candidates requires commitment_aware_ugal");
     if (!std::isfinite(alpha) || alpha < 0) throw std::invalid_argument("Invalid commitment alpha");
     if (beta && (!std::isfinite(*beta) || *beta < 0)) throw std::invalid_argument("Invalid soft claim beta");
     if (strategy == "none") {
@@ -118,7 +127,7 @@ std::unique_ptr<NetworkDecision> makeNetworkDecision(const std::string& strategy
         return std::make_unique<UgalLNetworkDecision>();
     }
     if (strategy == "commitment_aware_ugal") {
-        return std::make_unique<UgalLNetworkDecision>(true, alpha, beta);
+        return std::make_unique<UgalLNetworkDecision>(true, alpha, beta, valiant_candidates);
     }
     throw std::invalid_argument("Unsupported network decision strategy '" + strategy + "'");
 }

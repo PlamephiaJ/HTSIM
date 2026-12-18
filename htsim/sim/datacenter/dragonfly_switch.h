@@ -44,6 +44,10 @@ public:
         uint32_t h_val = 0;
         bool compared = false;
         bool use_valiant = false;
+        // Egress-aware decisions only: non-minimal candidates evaluated, and the
+        // 1-based evaluation index of the cheapest one (pressure call order).
+        uint32_t candidates = 0;
+        uint32_t val_index = 0;
     };
 
     // Shared by per-packet UGAL_L and messagelet network decisions. Uses this
@@ -54,6 +58,14 @@ public:
     // Demand prediction must not consume the actual routing RNG sequence.
     UgalDecision previewUgalDecision(uint32_t src_switch, uint32_t dst_switch,
                                      const PressureQuery& pressure);
+    // Entry-switch commitment decisions between groups: compare the minimal path with
+    // up to `candidates` distinct non-minimal global egresses of the source group
+    // (all of them when `candidates` reaches their count). Each candidate leaves the
+    // group through its egress and then routes minimally; cost = pressure * hops,
+    // and the cheapest candidate replaces minimal only when strictly cheaper.
+    // Sampling uses a dedicated RNG, so the native UGAL sequence is untouched.
+    UgalDecision egressUgalDecision(uint32_t src_switch, uint32_t dst_switch,
+                                    const PressureQuery& pressure, uint32_t candidates);
 
     static void set_config(RoutingStrategy routing_strategy,
                            bool trim_disable,
@@ -81,6 +93,7 @@ private:
     std::unordered_map<Packet*, bool> _packets;
 
     std::mt19937 _generator;
+    std::mt19937 _egress_generator;
     std::uniform_int_distribution<> _dist_a;
     std::uniform_int_distribution<> _dist_h;
 

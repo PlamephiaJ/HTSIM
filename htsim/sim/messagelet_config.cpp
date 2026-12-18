@@ -77,6 +77,13 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
     readOptional(tree, "routing.default", config.routing.default_route, filename);
     readOptional(tree, "routing.network_decision", config.routing.network_decision, filename);
     readOptional(tree, "routing.commitment_alpha", config.routing.commitment_alpha, filename);
+    {
+        int64_t candidates = config.routing.valiant_candidates;
+        readOptional(tree, "routing.valiant_candidates", candidates, filename);
+        if (candidates < 0 || candidates > 65535)
+            throw std::invalid_argument("routing.valiant_candidates must be in [0, 65535]");
+        config.routing.valiant_candidates = static_cast<uint32_t>(candidates);
+    }
     readOptional(tree, "routing.soft_claim.enabled", config.routing.soft_claim.enabled, filename);
     readOptional(tree, "routing.soft_claim.policy", config.routing.soft_claim.policy, filename);
     readOptional(tree, "routing.soft_claim.priority", config.routing.soft_claim.priority, filename);
@@ -94,6 +101,7 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
     }
     readOptional(tree, "logging.priority_history", config.logging.priority_history, filename);
     readOptional(tree, "logging.queue_service", config.logging.queue_service, filename);
+    readOptional(tree, "logging.retransmissions", config.logging.retransmissions, filename);
     readOptional(tree, "estimation.implementation", config.estimation.implementation, filename);
 
     if (schema_version != kSchemaVersion) {
@@ -146,6 +154,11 @@ void MessageletConfig::validate() const {
         throw std::invalid_argument("Unsupported network decision strategy '" +
                                     routing.network_decision + "'");
     }
+    if (routing.valiant_candidates && routing.network_decision != "commitment_aware_ugal")
+        throw std::invalid_argument("routing.valiant_candidates requires commitment_aware_ugal");
+    if (routing.valiant_candidates && routing.soft_claim.enabled)
+        throw std::invalid_argument("routing.valiant_candidates is not supported with soft claim, "
+                                    "whose demand preview uses the native candidate");
     if (!std::isfinite(routing.commitment_alpha) || routing.commitment_alpha < 0) {
         throw std::invalid_argument("routing.commitment_alpha must be finite and nonnegative");
     }

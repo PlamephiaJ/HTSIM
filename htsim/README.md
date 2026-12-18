@@ -215,6 +215,22 @@ Valiant hop-count walk. Subsequent forwarding follows that fixed path with no
 further UGAL decisions. This applies HTSim's decision at messagelet boundaries;
 the `-routing UGAL_L` mode continues making decisions at each packet hop.
 
+Skipping matching first hops is harmless hop by hop, where the next switch decides
+again, but a frozen entry decision then never sees a different global egress
+behind the same first hop. `routing.valiant_candidates` (default 0 = the behaviour
+above) changes inter-group `commitment_aware_ugal` decisions only. It requires
+Soft Claim off.
+
+- **Candidates.** The source group's global egresses other than the minimal path's
+  egress. Each leaves the group through its egress, then routes minimally.
+- **Sampling.** Up to K distinct candidates are drawn uniformly with a dedicated
+  per-switch RNG, so the native sequence is untouched. A K at or above their count
+  means all of them; p4a2h2 has three.
+- **Cost.** Each candidate costs `hops * (Q + alpha * R)` of its egress. The
+  cheapest replaces minimal only when strictly cheaper.
+- **Logging.** The decision log records the minimal path and the cheapest
+  candidate, plus `valiant_candidates`, the number compared.
+
 The default `"none"` preserves static/default routing. A network decision policy
 and `-routing_config` are mutually exclusive. To implement another policy, derive
 from `NetworkDecision` and install it with
@@ -743,7 +759,8 @@ All are off by default. Paths are relative to the working directory.
   "trace_decisions": true,
   "gra_events": false,
   "priority_history": "history.csv",
-  "queue_service": "queues.csv"
+  "queue_service": "queues.csv",
+  "retransmissions": "retransmissions.csv"
 }
 ```
 
@@ -756,10 +773,20 @@ All are off by default. Paths are relative to the working directory.
   The middle columns are `global_slack_online` fields and are empty for other
   strategies.
 - `queue_service` writes one row per queue at exit:
-  `queue,packets,bytes,multi_comm,mixed_priority,bypass`. These are
-  data-packet services, services with another COMM's data waiting, with a
-  waiting packet of a different service priority, and services that did not
-  pick the oldest waiting packet.
+  `queue,packets,bytes,multi_comm,mixed_priority,bypass,trimmed,dropped,rtx_packets,rtx_bytes`.
+  The columns count:
+  - data-packet services;
+  - services with another COMM's data waiting;
+  - services with a waiting packet of a different service priority;
+  - services that did not pick the oldest waiting packet;
+  - data packets trimmed or dropped on overflow;
+  - services of retransmitted (`DATA_RTX`) packets.
+- `retransmissions` writes one row per completed UEC flow, flushed as written:
+  `transport_flow_id,src_host,dst_host,flow_bytes,start_ps,end_ps,new_pkts,rtx_pkts,rtx_nack,rtx_rto,rtx_sleek,rto_fires,nacks_received,sink_duplicates,sink_trimmed`.
+  - `rtx_pkts` counts retransmitted packets actually sent.
+  - `rtx_nack`, `rtx_rto` and `rtx_sleek` count packets queued for
+    retransmission after a trim NACK, an RTO, or SLEEK loss detection.
+  - `rto_fires` counts RTO expiries.
 
 #### Incremental estimation (`estimation.implementation`)
 

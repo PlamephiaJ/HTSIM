@@ -7,6 +7,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <set>
+#include <memory>
+#include <map>
 #include <stdexcept>
 #include <vector>
 #include <unistd.h>
@@ -159,6 +162,89 @@ void checkGroupCommitments() {
     assert(gra.snapshot().messagelets.empty());
     // Already-admitted data must not reappear in R after later trimming.
     assert(gra.snapshot().version == 5); // two commits, three unique admissions
+    events.setEndtime(0);
+}
+
+// p4a2h2 (5 groups): host 4 on SW1 sends to host 12 on SW3. Minimal is SW1 -> SW0 -> SW3,
+// leaving group 0 on SW0 -> SW3. Group 0's other global egresses are SW0 -> SW5 (shares the
+// minimal first hop, 4 hops), SW1 -> SW6 (4 hops) and SW1 -> SW8 (2 hops: SW8 -> SW3).
+void checkEgressCandidates() {
+    auto& events = EventList::getTheEventList();
+    events.setEndtime(1); // admission-only test: do not schedule queue departures
+    using Corridor = GroupRoutingAgent::Corridor;
+    const Corridor min_c{0, 3}, shared{0, 5}, own6{1, 6}, own8{1, 8};
+    std::vector<std::unique_ptr<PacketFlow>> flows;
+    // A fresh topology per scenario; R (alpha = 1) sets each egress's pressure.
+    auto scenario = [&](std::map<Corridor, uint64_t> r, uint32_t k, uint32_t decisions = 1) {
+        auto topology = std::make_unique<DragonflyTopology>(COMPOSITE, 1000000, nullptr, &events);
+        topology->construct_topology(4, 2, 2);
+        auto& gra = topology->groupRoutingAgent(0);
+        for (const auto& [c, bytes] : r) {
+            flows.push_back(std::make_unique<PacketFlow>(nullptr));
+            gra.commit({0, flows.back()->flow_id(), 0}, c, bytes);
+        }
+        UgalLNetworkDecision policy(true, 1.0, std::nullopt, k);
+        std::vector<std::pair<NetworkRoute, Corridor>> out;
+        for (uint32_t i = 0; i < decisions; ++i) {
+            auto route = policy.decide({*topology, 4, 12, 7, 4096, 4096, i});
+            const auto c = *gra.corridorForRoute(4, 12, route.path_id);
+            out.emplace_back(std::move(route), c);
+        }
+        return out;
+    };
+    const uint64_t busy = 100 * 1024;
+
+    // The shared-first-hop egress wins once it is a candidate (all three compared).
+    auto all = scenario({{min_c, busy}, {own6, busy}, {own8, busy}}, 3).at(0);
+    assert(all.first.description == "valiant" && all.second == shared);
+    assert(all.first.path_id == ((0u << 16) | 5u));
+    assert(all.first.log_info.at("valiant_candidates") == "3");
+    assert(all.first.log_info.at("val_egress_switch") == "0" && all.first.log_info.at("val_remote_switch") == "5");
+    assert(all.first.log_info.at("h_min") == "2" && all.first.log_info.at("h_val") == "4");
+    // K larger than the candidate set means "all".
+    assert(scenario({{min_c, busy}, {own6, busy}, {own8, busy}}, 100).at(0).second == shared);
+
+    // HTSim's native candidate never reaches SW0 -> SW5 from SW1 (same first hop).
+    for (const auto& [route, c] : scenario({{min_c, busy}, {own6, busy}, {own8, busy}}, 0, 64))
+        assert(!(c == shared));
+
+    // Reversed pressure and all-equal cost both keep minimal (ties choose minimal).
+    auto reversed = scenario({{shared, busy}, {own6, busy}, {own8, busy}}, 3).at(0);
+    assert(reversed.first.description == "minimum" && reversed.second == min_c);
+    assert(reversed.first.path_id == ((0u << 16) | 3u));
+    auto idle = scenario({}, 3).at(0);
+    assert(idle.first.description == "minimum" && idle.first.log_info.at("compared") == "true");
+
+    // Hop weighting: SW1 -> SW8 has minimal's hop count, so slightly less pressure wins,
+    // while SW0 -> SW5 (4 hops) with half the pressure ties 2 * 10K and stays out.
+    auto hops = scenario({{min_c, 10000}, {shared, 5000}, {own6, busy}, {own8, 9999}}, 3).at(0);
+    assert(hops.first.description == "valiant" && hops.second == own8);
+    assert(hops.first.path_id == ((8u << 16) | 3u));
+    auto tie = scenario({{min_c, 10000}, {shared, 5000}, {own6, busy}, {own8, 10000}}, 3).at(0);
+    assert(tie.first.description == "minimum");
+
+    // K = 1 samples one distinct egress per decision; over many decisions each appears.
+    std::set<Corridor> seen;
+    for (const auto& [route, c] : scenario({{min_c, busy}}, 1, 64)) {
+        assert(route.log_info.at("valiant_candidates") == "1" && route.description == "valiant");
+        seen.insert(c);
+    }
+    assert((seen == std::set<Corridor>{shared, own6, own8}));
+
+    // Same-group traffic keeps the native path; only commitment-aware UGAL accepts K.
+    {
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        UgalLNetworkDecision policy(true, 1.0, std::nullopt, 3);
+        assert(policy.decide({topology, 0, 4, 7, 4096, 4096, 0}).log_info.count("valiant_candidates"));
+    }
+    bool rejected = false;
+    try {
+        makeNetworkDecision("ugal_l", 1.0, std::nullopt, 2);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    assert(rejected && makeNetworkDecision("commitment_aware_ugal", 1.0, std::nullopt, 2));
     events.setEndtime(0);
 }
 
@@ -635,6 +721,7 @@ int main(int argc, char** argv) {
     assert(rejected);
     checkUgalCosts();
     checkGroupCommitments();
+    checkEgressCandidates();
     auto granularity = MessageletRuntime::Granularity::Messagelet;
     if (argc > 1 && std::string(argv[1]) == "flow")
         granularity = MessageletRuntime::Granularity::Flow;

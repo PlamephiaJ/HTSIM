@@ -37,18 +37,26 @@ public:
 
 class UgalLNetworkDecision final : public NetworkDecision {
 public:
+    // valiant_candidates > 0 (commitment-aware only): compare minimal with that many
+    // distinct non-minimal global egresses of the source group, see
+    // DragonflySwitch::egressUgalDecision(). 0 keeps HTSim's single sampled Valiant
+    // candidate, which skips the comparison when both share the first hop.
     explicit UgalLNetworkDecision(bool commitment_aware = false, double alpha = 1.0,
-                                 std::optional<double> beta = std::nullopt)
-        : _commitment_aware(commitment_aware), _alpha(alpha), _beta(beta.value_or(alpha)) {}
+                                 std::optional<double> beta = std::nullopt,
+                                 uint32_t valiant_candidates = 0)
+        : _commitment_aware(commitment_aware), _alpha(alpha), _beta(beta.value_or(alpha)),
+          _valiant_candidates(valiant_candidates) {}
     NetworkRoute decide(const NetworkDecisionContext& context) override;
 private:
     bool _commitment_aware;
     double _alpha;
     double _beta;
+    uint32_t _valiant_candidates;
 };
 
 // "none" preserves the runtime's configured/static routes.
 std::unique_ptr<NetworkDecision> makeNetworkDecision(const std::string& strategy, double alpha = 1.0,
-                                                   std::optional<double> beta = std::nullopt);
+                                                   std::optional<double> beta = std::nullopt,
+                                                   uint32_t valiant_candidates = 0);
 
 #endif // NETWORK_DECISION_H

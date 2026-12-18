@@ -31,6 +31,10 @@ struct MessageletConfig {
         std::string default_route = "minimum";
         std::string network_decision = "none";
         double commitment_alpha = 1.0;
+        // Non-minimal global egresses compared by commitment_aware_ugal between
+        // groups; 0 keeps HTSim's single sampled Valiant candidate (see
+        // DragonflySwitch::egressUgalDecision).
+        uint32_t valiant_candidates = 0;
         struct SoftClaimSettings {
             bool enabled = false;
             std::string policy = "dag_priority";
@@ -50,8 +54,10 @@ struct MessageletConfig {
         // Optional output files, relative to the working directory; empty = off.
         // priority_history: one row per committed service priority, flushed as written.
         std::string priority_history;
-        // queue_service: per queue data-service counts, written at exit.
+        // queue_service: per queue data-service, trim and drop counts, written at exit.
         std::string queue_service;
+        // retransmissions: one row per completed flow, retransmissions by cause.
+        std::string retransmissions;
     } logging;
 
     struct SchedulingSettings {

@@ -119,6 +119,9 @@ public:
         int32_t rts_nacks;
         int32_t _sleek_counter;
     };
+    // Write one CSV row per completed flow to path: packets sent and
+    // retransmissions by cause. Off unless called.
+    static void enableRetransmissionLog(const std::string& path);
     struct NsccStats {
         mem_b inc_fair_bytes;
         mem_b inc_prop_bytes;
@@ -315,6 +318,9 @@ public:
     void runSleek(uint32_t ooo, UecBasePacket::seq_t cum_ack);
     void logFlowCompletionMetric();
     void reportFlowCompletion();
+    void logRetransmissions();
+    // Retransmissions queued per cause, and RTO expiries (see enableRetransmissionLog).
+    uint32_t _rtx_nack = 0, _rtx_rto = 0, _rtx_sleek = 0, _rto_fires = 0;
 
     //added for NSCC
     bool can_send_NSCC(mem_b pkt_size);

@@ -352,6 +352,8 @@ int main(int argc, char** argv) {
             GroupRoutingAgent::openPriorityHistory(config.logging.priority_history);
         if (!config.logging.queue_service.empty())
             CompositeQueue::enableServiceAudit(config.logging.queue_service);
+        if (!config.logging.retransmissions.empty())
+            UecSrc::enableRetransmissionLog(config.logging.retransmissions);
         if (config.routing.network_decision != "none" &&
             ((routing_strategy != DragonflySwitch::SOURCE && !entry) || goal_filename.empty())) {
             throw std::logic_error("Messagelet network decision requires -routing SOURCE and -goal, or -routing ENTRY_SWITCH with runtime.routing_mode ENTRY_SWITCH");
