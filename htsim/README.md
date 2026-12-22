@@ -599,9 +599,10 @@ keeps FIFO data service. Soft Claim can be toggled independently.
 ### Rerouting retransmissions
 
 `routing.reroute_retransmissions: true` gives every retransmitted copy a fresh decision at the
-entry switch, instead of sending it back along the path on which it was trimmed. Its commitment
-moves from the original corridor to the new one; its service priority does not change. It needs
-`ENTRY_SWITCH` with a network decision and no Soft Claim, and works with FIFO and priority queues.
+entry switch, instead of sending it back along the path on which it was trimmed. If the packet is
+still counted as committed to its original corridor, that commitment is released. The new corridor
+gets none: it sees the copy only once it is queued there. The service priority does not change.
+The option needs `ENTRY_SWITCH` with a network decision and no Soft Claim, and works with FIFO and priority queues.
 It is part of the main scheme since Exp10.4, but off by default so that earlier configurations
 keep their behaviour.
 

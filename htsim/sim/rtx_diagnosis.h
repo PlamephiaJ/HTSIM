@@ -21,7 +21,8 @@ class UecDataPacket;
 //   _queues.csv     per queue: arrivals and trims split first/retransmitted, congestion episodes
 //   _upstreams.csv  per queue and previous queue: arrivals before the first trim of an episode
 //   _returns.csv    retransmissions returning to the queue that last trimmed them, by whether
-//                   that queue had drained and by the time since the trim
+//                   that queue had drained and by the time since the trim, both on arrival;
+//                   trims counts how many of these arrivals were trimmed there again
 //   _windows.csv    per switch-switch queue and time window: arrivals, trims, service, occupancy
 //   _waits.csv      per queue: histogram of waiting time
 //   _events.csv     every event of a fixed sample of GOAL flows
@@ -37,9 +38,10 @@ public:
         // Congestion control: acknowledgements and bytes per NSCC branch, and how the branch
         // would change if the delay sample were the one FIFO queues would have produced.
         std::array<uint64_t, BRANCHES> acks{}, bytes{};
-        uint64_t ecn_acks = 0, delay_samples = 0;
+        uint64_t ecn_acks = 0, delay_samples = 0, rts_samples = 0;
         uint64_t noop_fifo_decrease = 0, decrease_fifo_noop = 0, prop_fifo_fair = 0, fair_fifo_prop = 0;
-        double delay_ps = 0, fifo_delay_ps = 0;
+        double delay_ps = 0, fifo_delay_ps = 0; // over delay_samples: ACKs of data packets only
+        double nscc_delay_ps = 0;               // delay given to NSCC, over all acks
         uint64_t sends = 0, cwnd_sum = 0, cwnd_max = 0, in_flight_sum = 0;
         // Entry decisions: the first path and score, and how many decisions chose a detour.
         bool routed = false;
@@ -90,7 +92,7 @@ public:
     ~RtxDiagnosis();
 
     QueueState& queue(const std::string& name, mem_b ecn_min);
-    void arrival(QueueState& q, const UecDataPacket& p, simtime_picosec now);
+    void arrival(QueueState& q, UecDataPacket& p, simtime_picosec now); // marks p with its return cell
     void trimmed(QueueState& q, const UecDataPacket& p, bool evicted, simtime_picosec now);
     void occupancy(QueueState& q, mem_b bytes, simtime_picosec now);
     // fifo_wait_ps estimates the wait under first-come-first-served order.

@@ -74,7 +74,8 @@ public:
     // Entry switches can see the same original packet again after a drop.
     void bindPacketOnce(Messagelet messagelet, uint64_t seqno, uint64_t payload_bytes);
     void admitted(Corridor corridor, const Packet& packet);
-    // Stop counting a bound packet towards its messagelet's corridor: its next copy goes elsewhere.
+    // Stop counting a bound packet towards its messagelet's corridor: its next copy is routed anew.
+    // No other corridor is charged; the copy counts there only once it is queued.
     void releasePacket(uint64_t transport_flow_id, uint64_t seqno);
     void setTrace(bool enabled) { _trace = enabled; }
     void setEventTrace(bool enabled) { _trace_events = enabled; }

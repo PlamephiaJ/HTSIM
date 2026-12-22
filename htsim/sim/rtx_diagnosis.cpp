@@ -43,7 +43,8 @@ RtxDiagnosis::RtxDiagnosis(const std::string& prefix, uint32_t window_us, uint32
         "stale_nacks,pkts_trim1,pkts_trim2,pkts_trim3,pkts_trim4_7,pkts_trim8,max_trims,"
         "ack_quick,ack_fair,ack_prop,ack_decrease,ack_noop,bytes_quick,bytes_fair,bytes_prop,bytes_decrease,bytes_noop,"
         "ecn_acks,delay_samples,delay_ns,fifo_delay_ns,noop_fifo_decrease,decrease_fifo_noop,prop_fifo_fair,fair_fifo_prop,"
-        "sends,cwnd_mean,cwnd_max,in_flight_mean,inc_fair,inc_prop,inc_fast,inc_eta,dec_multi,dec_quick,dec_nack");
+        "sends,cwnd_mean,cwnd_max,in_flight_mean,inc_fair,inc_prop,inc_fast,inc_eta,dec_multi,dec_quick,dec_nack,"
+        "rts_samples,nscc_delay_ns");
     _window_file = open("_windows.csv",
         "queue,window,first,rtx,trim_first,trim_rtx,served,peak_bytes,mean_bytes");
     _event_file = open("_events.csv", "time_ps,event,goal_flow_id,transport_flow_id,epsn,attempt,queue,value");
@@ -124,8 +125,9 @@ void RtxDiagnosis::close(QueueState& q) {
     e.pre_first = e.pre_rtx = e.post_first = e.post_rtx = e.trim_first = e.trim_rtx = 0;
 }
 
-void RtxDiagnosis::arrival(QueueState& q, const UecDataPacket& p, simtime_picosec now) {
+void RtxDiagnosis::arrival(QueueState& q, UecDataPacket& p, simtime_picosec now) {
     advance(q, now);
+    p.set_return_cell(0);
     const bool rtx = p.retransmitted();
     ++q.arrivals[rtx];
     ++(rtx ? q.window.rtx : q.window.first);
@@ -151,7 +153,9 @@ void RtxDiagnosis::arrival(QueueState& q, const UecDataPacket& p, simtime_picose
             if (t != f->second.packets.end() && t->second.last_queue == q.id) {
                 const auto since = t->second.last_time;
                 const auto state = q.last_empty > since ? EMPTIED : q.last_below > since ? BELOW_ECN_MIN : STAYED_CONGESTED;
-                ++q.returns[state][gapBucket(now - since)].arrivals;
+                const int gap = gapBucket(now - since);
+                ++q.returns[state][gap].arrivals;
+                p.set_return_cell(1 + state * kGapBuckets + gap);
             }
         }
     }
@@ -165,6 +169,7 @@ void RtxDiagnosis::trimmed(QueueState& q, const UecDataPacket& p, bool evicted, 
     ++(rtx ? q.window.trim_rtx : q.window.trim_first);
     ++(rtx ? q.episode.trim_rtx : q.episode.trim_first);
     if (!q.episode.first_trim) q.episode.first_trim = now;
+    if (const int cell = p.return_cell()) ++q.returns[(cell - 1) / kGapBuckets][(cell - 1) % kGapBuckets].trims;
     event(evicted ? "trim_evicted" : "trim_arriving", p, &q, q.occupancy, now);
     const auto found = _flows.find(p.flow_id());
     if (found == _flows.end()) { // a duplicate copy of a flow that already completed
@@ -178,8 +183,6 @@ void RtxDiagnosis::trimmed(QueueState& q, const UecDataPacket& p, bool evicted, 
     if (t.count) {
         if (t.last_queue == q.id) {
             ++f.retrim_same_queue;
-            const auto state = q.last_empty > t.last_time ? EMPTIED : q.last_below > t.last_time ? BELOW_ECN_MIN : STAYED_CONGESTED;
-            ++q.returns[state][gapBucket(now - t.last_time)].trims;
         } else {
             ++f.retrim_other_queue;
         }
@@ -242,7 +245,9 @@ void RtxDiagnosis::finished(uint32_t flow_id, uint32_t src, uint32_t dst, uint64
         (ull)f.decrease_fifo_noop, (ull)f.prop_fifo_fair, (ull)f.fair_fifo_prop, (ull)f.sends, f.cwnd_sum / sends,
         (ull)f.cwnd_max, f.in_flight_sum / sends);
     for (const double v : window_changes) std::fprintf(_flow_file, ",%.0f", v);
-    std::fputc('\n', _flow_file);
+    uint64_t acks = 0;
+    for (const auto v : f.acks) acks += v;
+    std::fprintf(_flow_file, ",%llu,%.1f\n", (ull)f.rts_samples, f.nscc_delay_ps / std::max<uint64_t>(acks, 1) / 1000);
     _flows.erase(found);
 }
 

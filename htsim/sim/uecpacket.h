@@ -53,6 +53,7 @@ public:
         p->_fifo_delay_correction = 0;
         p->_previous_queue = 0;
         p->_attempt = 0;
+        p->_return_cell = 0;
         p->_type = UECDATA;
         p->_is_header = false;
         p->_bounced = false;
@@ -116,6 +117,8 @@ public:
     void set_previous_queue(uint32_t id_plus_one) { _previous_queue = id_plus_one; }
     uint32_t previous_queue() const { return _previous_queue; }
     void set_attempt(uint32_t attempt) { _attempt = attempt; } // 0 = first transmission
+    void set_return_cell(uint8_t cell) { _return_cell = cell; } // diagnosis only, see RtxDiagnosis
+    uint8_t return_cell() const { return _return_cell; }
     uint32_t attempt() const { return _attempt; }
 
     inline seq_t epsn() const {return _epsn;}
@@ -150,6 +153,7 @@ protected:
     int64_t _fifo_delay_correction = 0, _fifo_wait = 0;
     simtime_picosec _enqueued_at = 0;
     uint32_t _previous_queue = 0, _attempt = 0;
+    uint8_t _return_cell = 0;
     seq_t _epsn;
 
     pull_quanta _pull_target;  // in a real implemention we'd handle wrapping, but here just never wrap

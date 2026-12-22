@@ -1118,10 +1118,14 @@ void UecSrc::processAck(const UecAckPacket& pkt) {
             int64_t(raw_rtt) + pkt.fifo_delay_correction(), int64_t(_base_rtt));
         if (auto* log = RtxDiagnosis::get()) {
             if (auto* flow = log->find(_flow.flow_id())) {
-                ++flow->delay_samples;
-                flow->delay_ps += double(raw_rtt) - double(_base_rtt); // < 0 for an RTS response
-                flow->fifo_delay_ps += fifo_rtt - _base_rtt;
-                _diagnosed_fifo_delay = fifo_rtt - _base_rtt;
+                if (pkt.is_rts()) { // no data packet was delayed; raw_rtt may be below _base_rtt
+                    ++flow->rts_samples;
+                } else {
+                    ++flow->delay_samples;
+                    flow->delay_ps += raw_rtt - _base_rtt; // not negative: _base_rtt was just updated
+                    flow->fifo_delay_ps += fifo_rtt - _base_rtt;
+                    _diagnosed_fifo_delay = fifo_rtt - _base_rtt;
+                }
             }
         }
         if (_fifo_delay_feedback) raw_rtt = fifo_rtt;
@@ -1477,6 +1481,7 @@ void UecSrc::updateCwndOnAck_NSCC(bool skip, simtime_picosec delay, mem_b newly_
                        (slow ? RtxDiagnosis::FAIR_INCREASE : RtxDiagnosis::PROPORTIONAL_INCREASE);
             ++flow->acks[branch];
             flow->bytes[branch] += newly_acked_bytes;
+            flow->nscc_delay_ps += delay;
             flow->ecn_acks += skip;
             if (_diagnosed_fifo_delay && !adapted) {
                 const bool fifo_slow = *_diagnosed_fifo_delay >= _target_Qdelay;

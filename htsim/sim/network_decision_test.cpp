@@ -669,8 +669,11 @@ void checkRandomPriorityAndReroute() {
     // path and leaves the original commitment, while the flow's new packets keep the frozen path.
     gra.commit({9, 9, 0}, original, 100000000, load.flow_id());
     const auto pressure = gra.query(original).r_bytes;
+    std::map<GroupRoutingAgent::Corridor, uint64_t> before;
+    for (const auto& c : gra.snapshot().corridors) before[c.corridor] = c.r_bytes;
     auto* retry = route(flow, 7, 0, true);
     const auto next = *gra.corridorForRoute(4, 12, retry->pathid());
+    assert(gra.query(next).r_bytes == before.at(next)); // released, not moved
     assert(next != original && retry->service_priority() == first->service_priority());
     assert(gra.remaining({0, 7, 0}) == 4096 && gra.query(original).r_bytes == pressure - 4096);
     gra.admitted(next, *retry); // already released: no second reduction, no underflow
@@ -694,6 +697,34 @@ void checkRandomPriorityAndReroute() {
     assert(invalid([](auto& c) { c.routing.reroute_retransmissions = true; }));
     assert(invalid([](auto& c) { c.logging.rtx_diagnosis = "d"; c.logging.rtx_diagnosis_window_us = 0; }));
     assert(!invalid([](auto& c) { c.logging.rtx_diagnosis = "d"; }));
+}
+
+// A copy trimmed while waiting must count in the cell of its own arrival, not in a later one.
+void checkReturnCells() {
+    RtxDiagnosis::enable("rtx_diagnosis_test", 100, 1); // writes its files to the working directory
+    auto& log = *RtxDiagnosis::get();
+    auto& q = log.queue("test", 5000);
+    PacketFlow flow(nullptr);
+    Route route;
+    auto copy = [&](UecBasePacket::PacketType type) { return UecDataPacket::newpkt(flow, route, 0, 4160, type, 0); };
+    log.flow(flow.flow_id());
+    log.occupancy(q, 10000, timeFromUs(1.0)); // stays above the ECN minimum
+    auto* first = copy(UecBasePacket::DATA_PULL);
+    log.arrival(q, *first, timeFromUs(10.0));
+    log.trimmed(q, *first, false, timeFromUs(10.0));
+    auto* waiting = copy(UecBasePacket::DATA_PULL); // an original copy: never a return
+    log.arrival(q, *waiting, timeFromUs(11.0));
+    auto* retry = copy(UecBasePacket::DATA_RTX);
+    log.arrival(q, *retry, timeFromUs(11.9));
+    log.trimmed(q, *retry, true, timeFromUs(12.1));
+    log.trimmed(q, *waiting, true, timeFromUs(12.2));
+    for (int state = 0; state < RtxDiagnosis::DRAINED_STATES; ++state)
+        for (int gap = 0; gap < RtxDiagnosis::kGapBuckets; ++gap) {
+            const uint64_t expected = state == RtxDiagnosis::STAYED_CONGESTED && gap == 1; // [1, 2) us
+            assert(q.returns[state][gap].arrivals == expected && q.returns[state][gap].trims == expected);
+        }
+    assert(log.find(flow.flow_id())->retrim_same_queue == 2);
+    for (auto* p : {first, waiting, retry}) p->free();
 }
 
 void checkRuntimeFreezingAndRetransmission(MessageletRuntime::Granularity granularity,
@@ -900,6 +931,7 @@ int main(int argc, char** argv) {
         checkPooledAckReset();
         checkFifoDelayCorrection();
         checkRandomPriorityAndReroute();
+        checkReturnCells();
         std::cout << "Retransmission diagnosis tests passed\n";
         return 0;
     }

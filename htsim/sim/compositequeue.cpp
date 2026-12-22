@@ -396,7 +396,7 @@ void CompositeQueue::receivePacket(Packet& pkt)
 
     if (!pkt.header_only()){
         if (auto* queue = diagnosis(pkt))
-            RtxDiagnosis::get()->arrival(*queue, static_cast<const UecDataPacket&>(pkt), eventlist().now());
+            RtxDiagnosis::get()->arrival(*queue, static_cast<UecDataPacket&>(pkt), eventlist().now());
         if (_queuesize_low+pkt.size() <= _maxsize || (drand()<0.5 && canReplaceNewestData(pkt.size()))) {
             //regular packet; don't drop the arriving packet
 
