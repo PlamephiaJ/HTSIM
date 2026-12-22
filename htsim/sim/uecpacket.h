@@ -50,6 +50,9 @@ public:
         p->set_route(flow, route, full_size, epsn);  // also sets size and seqno
         p->_messagelet.reset();
         p->_service_priority.reset();
+        p->_fifo_delay_correction = 0;
+        p->_previous_queue = 0;
+        p->_attempt = 0;
         p->_type = UECDATA;
         p->_is_header = false;
         p->_bounced = false;
@@ -103,6 +106,18 @@ public:
     std::optional<long double> service_priority() const { return _service_priority; }
     void set_service_priority(std::optional<long double> priority) { _service_priority = priority; }
 
+    // Simulation-only annotations, never part of the packet size. Queues with priority dequeue
+    // add (estimated first-come-first-served wait) - (actual wait) to the delay correction.
+    void add_fifo_delay_correction(int64_t ps) { _fifo_delay_correction += ps; }
+    int64_t fifo_delay_correction() const { return _fifo_delay_correction; }
+    void mark_enqueued(simtime_picosec now, int64_t fifo_wait) { _enqueued_at = now; _fifo_wait = fifo_wait; }
+    simtime_picosec enqueued_at() const { return _enqueued_at; }
+    int64_t fifo_wait() const { return _fifo_wait; }
+    void set_previous_queue(uint32_t id_plus_one) { _previous_queue = id_plus_one; }
+    uint32_t previous_queue() const { return _previous_queue; }
+    void set_attempt(uint32_t attempt) { _attempt = attempt; } // 0 = first transmission
+    uint32_t attempt() const { return _attempt; }
+
     inline seq_t epsn() const {return _epsn;}
 
     inline pull_quanta pull_target() const {return _pull_target;}
@@ -132,6 +147,9 @@ public:
 protected:
     std::optional<MessageletInfo> _messagelet;
     std::optional<long double> _service_priority;
+    int64_t _fifo_delay_correction = 0, _fifo_wait = 0;
+    simtime_picosec _enqueued_at = 0;
+    uint32_t _previous_queue = 0, _attempt = 0;
     seq_t _epsn;
 
     pull_quanta _pull_target;  // in a real implemention we'd handle wrapping, but here just never wrap
@@ -228,6 +246,8 @@ public:
 
         p->_recvd_bytes = recv_bytes;
         p->_rcv_cwnd_pen = rcv_wnd_pen;
+        p->_fifo_delay_correction = 0;
+        p->_is_rts = false; // pooled: may have been the response to an RTS
         return p;
     }
   
@@ -250,6 +270,8 @@ public:
     uint64_t bitmap() const {return _sack_bitmap;}
     virtual PktPriority priority() const {return Packet::PRIO_HI;}
     
+    void set_fifo_delay_correction(int64_t ps) { _fifo_delay_correction = ps; }
+    int64_t fifo_delay_correction() const { return _fifo_delay_correction; }
     void set_probe_ack(bool probe_ack){ _is_probe_ack = probe_ack; }
     inline bool is_probe_ack() const {return _is_probe_ack;}
     inline void set_rtx_echo(bool rtx_bit){_rtx_echo = rtx_bit;};
@@ -277,6 +299,7 @@ protected:
     simtime_picosec _residency_time;
     uint32_t _out_of_order_count;
     bool _is_probe_ack;
+    int64_t _fifo_delay_correction = 0; // of the data packet that triggered this ACK
 
     static PacketDB<UecAckPacket> _packetdb;
 };
@@ -313,6 +336,7 @@ public:
         p->_recvd_bytes = recv_bytes;
         p->_target_bytes = tbytes;
         p->_last_hop = false;
+        p->_attempt = 0;
 
         return p;
     }
@@ -326,6 +350,8 @@ public:
     inline uint64_t recvd_bytes() const {return _recvd_bytes;}
     inline uint64_t target_bytes() const {return _target_bytes;}
 
+    void set_attempt(uint32_t attempt) { _attempt = attempt; } // copy that was trimmed (diagnosis only)
+    uint32_t attempt() const { return _attempt; }
     inline void set_last_hop(bool lh){ _last_hop = lh;}
     inline bool last_hop() const { return _last_hop;}
     virtual PktPriority priority() const {return Packet::PRIO_HI;}
@@ -338,6 +364,7 @@ protected:
     uint32_t _ev;
     uint64_t _recvd_bytes;
     uint64_t _target_bytes;
+    uint32_t _attempt = 0;
     bool _last_hop;
 
     bool _rnr;

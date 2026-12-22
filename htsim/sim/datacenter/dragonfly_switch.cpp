@@ -10,6 +10,7 @@
 #include "dragonfly_source_route.h"
 #include "data_collector.h"
 #include "uec.h"
+#include "rtx_diagnosis.h"
 
 bool DragonflySwitch::_trim_disable = false;
 uint16_t DragonflySwitch::_trim_size = 0;
@@ -393,6 +394,18 @@ DragonflySwitch::UgalDecision DragonflySwitch::previewUgalDecision(
     }
 }
 
+long double DragonflySwitch::randomPriority(const MessageletKey& key) {
+    // splitmix64 of (routing seed, DAG, flow): one score per flow, independent of time and DAG shape.
+    uint64_t x = (uint64_t{_routing_seed} << 40) ^ (key.dag_id << 32) ^ key.flow_id;
+    for (int round = 0; round < 2; ++round) {
+        x += 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        x ^= x >> 31;
+    }
+    return x / 18446744073709551616.0L;
+}
+
 void DragonflySwitch::routeEntryPacket(Packet& packet) {
     auto& data = static_cast<UecDataPacket&>(packet);
     const auto& info = *data.messagelet();
@@ -419,7 +432,8 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
             route.path_id = (first << 16) | second;
         }
         const auto corridor = gra.corridorForRoute(packet.src(), packet.dst(), route.path_id);
-        const auto service_priority = _entry_config.scheduling.priority_dequeue ?
+        const auto service_priority = _entry_config.scheduling.randomPriority() ?
+            std::optional<long double>(randomPriority(info.key)) : _entry_config.scheduling.priority_dequeue ?
             gra.servicePriority(info.key, packet.src(), packet.dst(), info.meta.mlet_size, eventlist().now() / 1000) :
             std::nullopt;
         if (_entry_config.logging.trace_decisions) {
@@ -449,6 +463,15 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
         // decisions therefore see its R even when Q is still zero.
         if (corridor) gra.commit(info.key, *corridor, info.meta.mlet_size, packet.flow_id());
         else gra.routeDecided(info.key);
+        if (auto* log = RtxDiagnosis::get())
+            log->routed(packet.flow_id(), info.key.flow_id, route.path_id,
+                corridor && corridor->second / _a != _topo->get_host_switch(packet.dst()) / _a,
+                service_priority ? &*service_priority : nullptr);
+        // Only the decision trace above reads the explanation; every messagelet's would stay in memory.
+        if (!_entry_config.logging.trace_decisions) {
+            route.log_info.clear();
+            route.description = {};
+        }
         found = _entry_routes.emplace(info.key, EntryRoute{
             std::move(route), info.meta, packet.src(), packet.dst(), packet.flow_id(), service_priority}).first;
     }
@@ -461,6 +484,16 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
         gra.bindPacketOnce(info.key, data.epsn(), packet.size() - UecSrc::_hdr_size);
     data.set_service_priority(cached.service_priority);
     packet.set_pathid(cached.route.path_id);
+    if (_entry_config.routing.reroute_retransmissions && data.retransmitted() && !packet.header_only()) {
+        if (corridor) gra.releasePacket(packet.flow_id(), data.epsn());
+        const uint64_t payload = packet.size() - UecSrc::_hdr_size;
+        const auto route = _entry_decision->decide({*_topo, packet.src(), packet.dst(), 0,
+            payload, payload, info.key.messagelet_idx, info.key});
+        packet.set_pathid(route.path_id);
+        if (route.path_id != cached.route.path_id)
+            if (auto* log = RtxDiagnosis::get())
+                if (auto* flow = log->find(packet.flow_id())) ++flow->rerouted;
+    }
 }
 
 Route* DragonflySwitch::getNextHop(Packet& pkt, BaseQueue* ingress_port) {

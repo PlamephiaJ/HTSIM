@@ -131,6 +131,7 @@ private:
         std::optional<long double> service_priority;
     };
     std::map<MessageletKey, EntryRoute> _entry_routes;
+    static long double randomPriority(const MessageletKey& key);
     void routeEntryPacket(Packet& packet);
 };
 

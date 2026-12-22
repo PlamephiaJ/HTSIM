@@ -580,6 +580,122 @@ void checkEntryCommitBeforeAdmission() {
     reused->free();
 }
 
+// The wait a packet would have had in arrival order, minus its actual wait (scheduling.fifo_delay_feedback).
+// Packets come from a pool. An ACK reusing the object of an RTS response must not claim to be one,
+// because the source ignores the RTT sample of such an ACK.
+void checkPooledAckReset() {
+    PacketFlow flow(nullptr);
+    auto newAck = [&] { return UecAckPacket::newpkt(flow, nullptr, 0, 0, 0, 0, false, 0, 0); };
+    auto* ack = newAck();
+    ack->set_is_rts(true);
+    ack->free();
+    auto* reused = newAck();
+    assert(reused == ack && !reused->is_rts());
+    reused->free();
+}
+
+void checkFifoDelayCorrection() {
+    auto& events = EventList::getTheEventList();
+    events.setEndtime(timeFromMs(10));
+    CompositeQueue::enableWaitTracking();
+    class Corrections : public PacketSink {
+    public:
+        void receivePacket(Packet& packet) override {
+            values.emplace_back(packet.id(), static_cast<UecDataPacket&>(packet).fifo_delay_correction());
+            packet.free();
+        }
+        const std::string& nodename() override { return name; }
+        std::vector<std::pair<packetid_t, int64_t>> values;
+        const std::string name = "corrections";
+    };
+    const int64_t drain = 4160 * 8 * 5; // 200 Gbps: 5 ps per bit
+    for (bool priority : {false, true}) {
+        CompositeQueue queue(speedFromGbps(200), 1000000, events, nullptr, 64);
+        if (priority) queue.enablePriorityDequeue();
+        Corrections sink;
+        Route route;
+        route.push_back(&sink);
+        PacketFlow flow(nullptr);
+        for (int id : {0, 1, 2, 3}) { // packet 0 is in service; then 3, 2, 1 by score
+            auto* packet = UecDataPacket::newpkt(flow, route, id, 4160, UecBasePacket::DATA_PULL, 0);
+            packet->set_service_priority(id);
+            queue.receivePacket(*packet);
+        }
+        while (events.doNextEvent()) {}
+        using Values = decltype(sink.values);
+        assert(sink.values == (priority ? Values{{0, 0}, {3, 2 * drain}, {2, 0}, {1, -2 * drain}} :
+                                          Values{{0, 0}, {1, 0}, {2, 0}, {3, 0}}));
+    }
+}
+
+void checkRandomPriorityAndReroute() {
+    auto& events = EventList::getTheEventList();
+    events.setEndtime(1);
+    DragonflySwitch::set_config(DragonflySwitch::ENTRY_SWITCH, false, 64);
+    MessageletConfig config;
+    config.runtime.routing_mode = MessageletConfig::RoutingMode::ENTRY_SWITCH;
+    config.routing.network_decision = "commitment_aware_ugal";
+    config.routing.valiant_candidates = 3;
+    config.routing.reroute_retransmissions = true;
+    config.scheduling.priority_dequeue = true;
+    config.scheduling.priority_source = "random";
+    config.validate();
+    DragonflySwitch::configureEntryRouting(config);
+    DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+    topology.construct_topology(4, 2, 2);
+    auto& entry = *static_cast<DragonflySwitch*>(topology.switches[1]);
+    auto& gra = topology.groupRoutingAgent(0);
+    PacketFlow flow(nullptr), other(nullptr), load(nullptr);
+    Route empty;
+    auto route = [&](PacketFlow& transport, uint64_t flow_id, uint64_t seq, bool retry) {
+        auto* p = UecDataPacket::newpkt(transport, empty, seq, 4160,
+            retry ? UecDataPacket::DATA_RTX : UecDataPacket::DATA_PULL, 0, 12);
+        p->set_src(4);
+        p->set_messagelet({{0, flow_id, 0}, {8192, 1}});
+        entry.getNextHop(*p, nullptr);
+        return p;
+    };
+    auto* first = route(flow, 7, 0, false);
+    auto* second = route(flow, 7, 1, false);
+    auto* another = route(other, 8, 0, false);
+    // No DAG or estimator is installed: one random score per flow.
+    assert(first->service_priority() && first->service_priority() == second->service_priority());
+    assert(*first->service_priority() >= 0 && *first->service_priority() < 1);
+    assert(first->service_priority() != another->service_priority());
+    const auto original = *gra.corridorForRoute(4, 12, first->pathid());
+    assert(second->pathid() == first->pathid() && gra.remaining({0, 7, 0}) == 8192);
+
+    // Packet 0 was trimmed before its corridor, which is now congested: its next copy takes another
+    // path and leaves the original commitment, while the flow's new packets keep the frozen path.
+    gra.commit({9, 9, 0}, original, 100000000, load.flow_id());
+    const auto pressure = gra.query(original).r_bytes;
+    auto* retry = route(flow, 7, 0, true);
+    const auto next = *gra.corridorForRoute(4, 12, retry->pathid());
+    assert(next != original && retry->service_priority() == first->service_priority());
+    assert(gra.remaining({0, 7, 0}) == 4096 && gra.query(original).r_bytes == pressure - 4096);
+    gra.admitted(next, *retry); // already released: no second reduction, no underflow
+    gra.admitted(original, *second);
+    assert(gra.remaining({0, 7, 0}) == 0);
+    // A copy of a packet that did enter the corridor changes no accounting.
+    auto* later = route(flow, 7, 1, true);
+    assert(gra.remaining({0, 7, 0}) == 0 && gra.query(original).r_bytes == pressure - 8192);
+    for (auto* p : {first, second, another, retry, later}) p->free();
+
+    const auto invalid = [](auto change) {
+        MessageletConfig config;
+        config.runtime.routing_mode = MessageletConfig::RoutingMode::ENTRY_SWITCH;
+        change(config);
+        try { config.validate(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    assert(invalid([](auto& c) { c.scheduling.priority_source = "random"; }));
+    assert(invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.priority_source = "x"; }));
+    assert(invalid([](auto& c) { c.scheduling.fifo_delay_feedback = true; }));
+    assert(invalid([](auto& c) { c.routing.reroute_retransmissions = true; }));
+    assert(invalid([](auto& c) { c.logging.rtx_diagnosis = "d"; c.logging.rtx_diagnosis_window_us = 0; }));
+    assert(!invalid([](auto& c) { c.logging.rtx_diagnosis = "d"; }));
+}
+
 void checkRuntimeFreezingAndRetransmission(MessageletRuntime::Granularity granularity,
                                           bool transparent = false, bool entry = false) {
     auto& events = EventList::getTheEventList();
@@ -778,6 +894,13 @@ int main(int argc, char** argv) {
         checkServicePriorityCommit();
         checkJoinSlackServicePriority();
         std::cout << "Priority dequeue tests passed\n";
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "rtx_diagnosis") {
+        checkPooledAckReset();
+        checkFifoDelayCorrection();
+        checkRandomPriorityAndReroute();
+        std::cout << "Retransmission diagnosis tests passed\n";
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "entry_admission") {

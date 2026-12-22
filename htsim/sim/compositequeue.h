@@ -20,6 +20,7 @@
 #include "eventlist.h"
 #include "network.h"
 #include "loggertypes.h"
+#include "rtx_diagnosis.h"
 
 class CompositeQueue : public Queue {
  public:
@@ -27,6 +28,9 @@ class CompositeQueue : public Queue {
                    EventList &eventlist, QueueLogger* logger, 
                    uint16_t trim_size, bool disable_trim=false);
     void enablePriorityDequeue();
+    // Measure every data packet's wait against the wait it would have had in first-come-
+    // first-served order, for scheduling.fifo_delay_feedback and logging.rtx_diagnosis.
+    static void enableWaitTracking() { _track_waits = true; }
     virtual void receivePacket(Packet& pkt);
     virtual void doNextEvent();
     // should really be private, but loggers want to see
@@ -134,6 +138,13 @@ public:
     static void enableServiceAudit(const std::string& path);
 private:
     bool canReplaceNewestData(mem_b size) const;
+    static bool _track_waits;
+    simtime_picosec _data_service_start = 0;
+    RtxDiagnosis::QueueState* _diagnosis = nullptr;
+    // The diagnosis record of this queue, or null when off or for non-UEC packets.
+    RtxDiagnosis::QueueState* diagnosis(const Packet& packet);
+    void trackArrival(Packet& packet);
+    void trackDeparture(Packet& packet);
     Packet* evictNewestData();
 };
 

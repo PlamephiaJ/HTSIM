@@ -12,6 +12,7 @@
 #include "messagelet_runtime.h"
 #include "uec_logger.h"
 #include "pciemodel.h"
+#include "rtx_diagnosis.h"
 
 using namespace std;
 
@@ -904,6 +905,12 @@ void UecSrc::logRetransmissions() {
 
 void UecSrc::reportFlowCompletion() {
     logRetransmissions();
+    if (auto* log = RtxDiagnosis::get()) {
+        const auto& s = _nscc_overall_stats;
+        log->finished(_flow.flow_id(), _srcaddr, _dstaddr, _flow_size, _stats.new_pkts_sent, _stats.rtx_pkts_sent,
+            _rtx_rto, {double(s.inc_fair_bytes), double(s.inc_prop_bytes), double(s.inc_fast_bytes),
+            double(s.inc_eta_bytes), double(s.dec_multi_bytes), double(s.dec_quick_bytes), double(s.dec_nack_bytes)});
+    }
     logFlowCompletionMetric();
     // Online observations come from transport completion, independently of
     // metric export and GOAL's later matched SEND/RECV FINISH notification.
@@ -1081,6 +1088,7 @@ void UecSrc::processAck(const UecAckPacket& pkt) {
     mem_b pkt_size;
     simtime_picosec delay;
     simtime_picosec raw_rtt = 0;
+    _diagnosed_fifo_delay.reset();
     simtime_picosec send_time = 0;
 
     if (i != _tx_bitmap.end() && validateSendTs(acked_psn, pkt.rtx_echo()) && (!pkt.is_probe_ack()) ) {
@@ -1104,6 +1112,19 @@ void UecSrc::processAck(const UecAckPacket& pkt) {
         if (!pkt.is_rts()) {
             update_base_rtt(raw_rtt);
         }
+
+        // Delay this packet would have reported if every queue had served in arrival order.
+        const simtime_picosec fifo_rtt = std::max<int64_t>(
+            int64_t(raw_rtt) + pkt.fifo_delay_correction(), int64_t(_base_rtt));
+        if (auto* log = RtxDiagnosis::get()) {
+            if (auto* flow = log->find(_flow.flow_id())) {
+                ++flow->delay_samples;
+                flow->delay_ps += double(raw_rtt) - double(_base_rtt); // < 0 for an RTS response
+                flow->fifo_delay_ps += fifo_rtt - _base_rtt;
+                _diagnosed_fifo_delay = fifo_rtt - _base_rtt;
+            }
+        }
+        if (_fifo_delay_feedback) raw_rtt = fifo_rtt;
         
         if (raw_rtt >= _base_rtt) {
             update_delay(raw_rtt, true, pkt.ecn_echo());
@@ -1447,7 +1468,25 @@ void UecSrc::dontUpdateCwndOnAck(bool skip, simtime_picosec delay, mem_b newly_a
 void UecSrc::updateCwndOnAck_NSCC(bool skip, simtime_picosec delay, mem_b newly_acked_bytes) {
     // bool can_decrease = _exp_avg_ecn > _ecn_thresh;
 
-    if (quick_adapt(false, skip, delay))
+    const bool adapted = quick_adapt(false, skip, delay);
+    if (auto* log = RtxDiagnosis::get())
+        if (auto* flow = log->find(_flow.flow_id())) {
+            const bool slow = delay >= _target_Qdelay;
+            const auto branch = adapted ? RtxDiagnosis::QUICK_ADAPT :
+                skip ? (slow ? RtxDiagnosis::DECREASE : RtxDiagnosis::NOOP) :
+                       (slow ? RtxDiagnosis::FAIR_INCREASE : RtxDiagnosis::PROPORTIONAL_INCREASE);
+            ++flow->acks[branch];
+            flow->bytes[branch] += newly_acked_bytes;
+            flow->ecn_acks += skip;
+            if (_diagnosed_fifo_delay && !adapted) {
+                const bool fifo_slow = *_diagnosed_fifo_delay >= _target_Qdelay;
+                flow->noop_fifo_decrease += skip && !slow && fifo_slow;
+                flow->decrease_fifo_noop += skip && slow && !fifo_slow;
+                flow->prop_fifo_fair += !skip && !slow && fifo_slow;
+                flow->fair_fifo_prop += !skip && slow && !fifo_slow;
+            }
+        }
+    if (adapted)
         return;
 
     if (!skip && delay >= _target_Qdelay) {
@@ -1678,6 +1717,12 @@ void UecSrc::processNack(const UecNackPacket& pkt) {
 
     // move the packet to the RTX queue
     auto i = _tx_bitmap.find(nacked_seqno);
+    if (auto* log = RtxDiagnosis::get()) {
+        // The trimmed copy is not the latest one sent.
+        const auto latest = _rtx_times.find(nacked_seqno);
+        if (latest != _rtx_times.end() && pkt.attempt() < latest->second)
+            if (auto* flow = log->find(_flow.flow_id())) ++flow->stale_nacks;
+    }
     if (i == _tx_bitmap.end()) {
         if (_debug_src)
             cout << _flow.str() << " " << "Didn't find NACKed packet in _active_packets flow " << _flow.str() << endl;
@@ -2187,6 +2232,18 @@ void UecSrc::cancelRTO() {
     }
 }
 
+void UecSrc::diagnoseSend(UecDataPacket& packet) {
+    packet.set_attempt(_rtx_times.at(packet.epsn()));
+    auto* log = RtxDiagnosis::get();
+    if (!log) return;
+    auto& flow = log->flow(_flow.flow_id());
+    ++flow.sends;
+    flow.cwnd_sum += _cwnd;
+    flow.cwnd_max = std::max<uint64_t>(flow.cwnd_max, _cwnd);
+    flow.in_flight_sum += std::max<mem_b>(_in_flight, 0);
+    log->event(packet.retransmitted() ? "send_rtx" : "send_new", packet, nullptr, _cwnd, eventlist().now());
+}
+
 mem_b UecSrc::sendNewPacket(const Route& route) {
     if (_debug_src)
         cout << timeAsUs(eventlist().now()) << " " << _flow.str() << " " << _nodename
@@ -2250,6 +2307,7 @@ mem_b UecSrc::sendNewPacket(const Route& route) {
              << " ar " << p->ar()
              << endl;
     }
+    diagnoseSend(*p);
     p->sendOn();
     _highest_sent++;
     _stats.new_pkts_sent++;
@@ -2296,6 +2354,7 @@ mem_b UecSrc::sendRtxPacket(const Route& route) {
              << " in_flight " << _in_flight << " pull_target " << _pull_target << " pull " << _pull << endl;
     }
     p->set_ar(true);
+    diagnoseSend(*p);
     p->sendOn();
     _stats.rtx_pkts_sent++;
     startRTO(eventlist().now());
@@ -2937,6 +2996,7 @@ void UecSink::processData(UecDataPacket& pkt) {
         // the ACK state of OOO packets.
         UecAckPacket* ack_packet =
             sack(pkt.path_id(), ecn ? pkt.epsn() : sackBitmapBase(pkt.epsn()), pkt.epsn(), ecn, pkt.retransmitted());
+        ack_packet->set_fifo_delay_correction(pkt.fifo_delay_correction());
         _nic.sendControlPacket(ack_packet, NULL, this);
 
         _accepted_bytes = 0;  // careful about this one.
@@ -3007,6 +3067,7 @@ void UecSink::processData(UecDataPacket& pkt) {
     if (ecn || shouldSack() || force_ack) {
         UecAckPacket* ack_packet =
             sack(pkt.path_id(), (ecn || pkt.ar()) ? pkt.epsn() : sackBitmapBase(pkt.epsn()), pkt.epsn(), ecn, pkt.retransmitted());
+        ack_packet->set_fifo_delay_correction(pkt.fifo_delay_correction());
 
         if (_src->debug()) {
             cout << " UecSink " << _nodename << " src " << _src->nodename()
@@ -3070,6 +3131,7 @@ void UecSink::processTrimmed(const UecDataPacket& pkt) {
              << " flow " << _src->flow()->str() << endl;
 
     UecNackPacket* nack_packet = nack(pkt.path_id(), pkt.epsn(), is_last_hop, (bool)(pkt.flags() & ECN_CE));
+    nack_packet->set_attempt(pkt.attempt());
 
     // nack_packet->sendOn();
     _nic.sendControlPacket(nack_packet, NULL, this);

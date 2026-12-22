@@ -42,6 +42,10 @@ struct MessageletConfig {
             // Unset follows commitment_alpha, including programmatic changes.
             std::optional<double> beta;
         } soft_claim;
+        // Route every retransmitted copy with a fresh decision at the entry switch instead of
+        // reusing its messagelet's path. Part of the main scheme since Exp10.4; off by default
+        // so that earlier configurations keep their behaviour.
+        bool reroute_retransmissions = false;
         double softClaimBeta() const { return soft_claim.beta.value_or(commitment_alpha); }
     } routing;
 
@@ -58,10 +62,21 @@ struct MessageletConfig {
         std::string queue_service;
         // retransmissions: one row per completed flow, retransmissions by cause.
         std::string retransmissions;
+        // rtx_diagnosis: file prefix of the aggregated trim/retransmission diagnosis (rtx_diagnosis.h),
+        // with its time window and the "every n-th GOAL flow" sample of the full event log.
+        std::string rtx_diagnosis;
+        uint32_t rtx_diagnosis_window_us = 100;
+        uint32_t rtx_diagnosis_sample = 2000;
     } logging;
 
     struct SchedulingSettings {
         bool priority_dequeue = false;
+        // Interventions for diagnosis. "random" gives each flow a fixed pseudo-random score that
+        // ignores the DAG; "strategy" uses routing.soft_claim.priority.
+        std::string priority_source = "strategy";
+        // Congestion control sees the delay the packet would have had with FIFO queues.
+        bool fifo_delay_feedback = false;
+        bool randomPriority() const { return priority_source == "random"; }
     } scheduling;
 
     struct EstimationSettings {

@@ -287,7 +287,8 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
     if (rank_dags.empty()) topology->initializeGraStaticGraphs({std::move(graph.dag)});
     else topology->initializeGraStaticGraphs(partitionGraGoalDag(std::move(graph.dag), rank_dags));
     if (_config.scheduling.priority_dequeue) topology->enablePriorityDequeue();
-    if (_config.routing.soft_claim.enabled || _config.scheduling.priority_dequeue) {
+    if (_config.routing.soft_claim.enabled ||
+        (_config.scheduling.priority_dequeue && !_config.scheduling.randomPriority())) {
         if (_config.routing.soft_claim.priority == "global_slack_online")
             _fct_predictor = std::make_shared<OnlineFctPredictor>(topology->groupRoutingAgent(0).staticGraph());
         const std::shared_ptr<const RoutingPriorityStrategy> priority = makeRoutingPriorityStrategy(

@@ -353,17 +353,26 @@ void GroupRoutingAgent::admitted(Corridor c, const Packet& packet) {
     // admitted intact and trimmed/dropped later has already entered it.
     if (packet.type() != UECDATA || packet.header_only()) return;
     const auto& data = static_cast<const UecDataPacket&>(packet);
-    auto found = _packets.find({packet.flow_id(), data.epsn()});
+    enter(packet.flow_id(), data.epsn(), c, "first_admission");
+}
+
+void GroupRoutingAgent::releasePacket(uint64_t transport_flow_id, uint64_t seqno) {
+    enter(transport_flow_id, seqno, std::nullopt, "released");
+}
+
+void GroupRoutingAgent::enter(uint64_t transport_flow_id, uint64_t seqno, std::optional<Corridor> through,
+                              const char* action) {
+    auto found = _packets.find({transport_flow_id, seqno});
     if (found == _packets.end()) return; // other group, transparent or native flow
     auto& p = found->second;
     auto& commitment = _commitments.at(p.messagelet);
-    if (p.entered || commitment.corridor != c) return;
+    if (p.entered || (through && commitment.corridor != *through)) return;
     if (p.bytes > commitment.remaining_bytes) throw std::logic_error("GRA accounting underflow");
     p.entered = true;
     commitment.remaining_bytes -= p.bytes;
-    _remaining.at(c) -= p.bytes;
+    _remaining.at(commitment.corridor) -= p.bytes;
     ++_version;
-    log("first_admission", p.messagelet, commitment, p.bytes, data.epsn());
+    log(action, p.messagelet, commitment, p.bytes, seqno);
 }
 
 void GroupRoutingAgent::log(const char* action, Messagelet m, const Commitment& state,

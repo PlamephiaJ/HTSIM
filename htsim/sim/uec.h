@@ -171,6 +171,9 @@ public:
     virtual void makeReusable(UecMsgTracker* conn_reuse_tracker) override { _msg_tracker.emplace(conn_reuse_tracker); };
     virtual void addToBacklog(mem_b size) override;
 
+    // Congestion control uses the delay packets would have had with FIFO queues
+    // (scheduling.fifo_delay_feedback).
+    static inline bool _fifo_delay_feedback = false;
     static void setMinRTO(uint32_t min_rto_in_us) {
         _min_rto = timeFromUs((uint32_t)min_rto_in_us);
     }
@@ -213,6 +216,7 @@ public:
     virtual void activate();
     static int _global_node_count;
     static simtime_picosec _min_rto;
+    std::optional<simtime_picosec> _diagnosed_fifo_delay; // FIFO-equivalent sample of the current ACK
     static uint16_t _hdr_size;
     static uint16_t _mss;  // does not include header
     static uint16_t _mtu;  // does include header
@@ -284,6 +288,7 @@ public:
     void sendIfPermitted();
     mem_b sendPacket(const Route& route);
     mem_b sendNewPacket(const Route& route);
+    void diagnoseSend(UecDataPacket& packet);
     mem_b sendRtxPacket(const Route& route);
     void sendRTS();
     void sendProbe();

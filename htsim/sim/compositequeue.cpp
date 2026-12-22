@@ -75,8 +75,41 @@ void CompositeQueue::enqueueData(Packet* packet) {
     data.arrivals.emplace(arrival, inserted.first);
 }
 
+bool CompositeQueue::_track_waits = false;
+
+RtxDiagnosis::QueueState* CompositeQueue::diagnosis(const Packet& packet) {
+    auto* log = RtxDiagnosis::get();
+    if (!log || packet.type() != UECDATA) return nullptr;
+    if (!_diagnosis) _diagnosis = &log->queue(_name, _ecn_minthresh);
+    return _diagnosis;
+}
+
+void CompositeQueue::trackArrival(Packet& packet) {
+    if (!_track_waits || packet.type() != UECDATA) return;
+    // Everything queued now would be served first, less what the current service already sent.
+    // High-priority headers are ignored; under FIFO service this estimate can be checked directly.
+    int64_t wait = _queuesize_low * _ps_per_byte;
+    if (_serv == QUEUE_LOW) wait -= eventlist().now() - _data_service_start;
+    static_cast<UecDataPacket&>(packet).mark_enqueued(eventlist().now(), std::max<int64_t>(wait, 0));
+}
+
+void CompositeQueue::trackDeparture(Packet& packet) {
+    if (!_track_waits || packet.type() != UECDATA) return;
+    auto& data = static_cast<UecDataPacket&>(packet);
+    const auto now = eventlist().now();
+    const int64_t wait = int64_t(now - data.enqueued_at()) - int64_t(drainTime(&packet));
+    if (_priority_data) data.add_fifo_delay_correction(data.fifo_wait() - wait);
+    if (auto* queue = diagnosis(packet)) {
+        auto* log = RtxDiagnosis::get();
+        log->served(*queue, data, wait, data.fifo_wait(), now);
+        log->occupancy(*queue, _queuesize_low, now);
+        data.set_previous_queue(queue->id + 1);
+    }
+}
+
 void CompositeQueue::beginDataService() {
     _serv = QUEUE_LOW;
+    _data_service_start = eventlist().now();
     Packet* packet;
     if (_priority_data) {
         auto& data = *_priority_data;
@@ -275,6 +308,7 @@ void CompositeQueue::completeService(){
             pkt = _enqueued_low.pop();
         }
         _queuesize_low -= pkt->size();
+        trackDeparture(*pkt);
 
         bool ecn = decide_ECN();
         //ECN mark on deque
@@ -361,6 +395,8 @@ void CompositeQueue::receivePacket(Packet& pkt)
     if (_logger) _logger->logQueue(*this, QueueLogger::PKT_ARRIVE, pkt);
 
     if (!pkt.header_only()){
+        if (auto* queue = diagnosis(pkt))
+            RtxDiagnosis::get()->arrival(*queue, static_cast<const UecDataPacket&>(pkt), eventlist().now());
         if (_queuesize_low+pkt.size() <= _maxsize || (drand()<0.5 && canReplaceNewestData(pkt.size()))) {
             //regular packet; don't drop the arriving packet
 
@@ -389,6 +425,8 @@ void CompositeQueue::receivePacket(Packet& pkt)
                     // cout << "A [ " << _enqueued_low.size() << " " << _enqueued_high.size() << " ] STRIP" << endl;
                     // cout << "booted_pkt->size(): " << booted_pkt->size();
                     auditLoss(*booted_pkt, false);
+                    if (auto* queue = diagnosis(*booted_pkt))
+                        RtxDiagnosis::get()->trimmed(*queue, static_cast<const UecDataPacket&>(*booted_pkt), true, eventlist().now());
                     booted_pkt->strip_payload(_trim_size);
                     // cout << "CQ trim at " << _nodename << endl;
                     _num_stripped++;
@@ -433,8 +471,11 @@ void CompositeQueue::receivePacket(Packet& pkt)
             }
 
             //assert(_queuesize_low+pkt.size()<= _maxsize);
+            trackArrival(pkt);
             enqueueData(&pkt);
             _queuesize_low += pkt.size();
+            if (auto* queue = diagnosis(pkt))
+                RtxDiagnosis::get()->occupancy(*queue, _queuesize_low, eventlist().now());
             notifyAdmission(pkt);
             if (_logger) _logger->logQueue(*this, QueueLogger::PKT_ENQUEUE, pkt);
             
@@ -461,6 +502,8 @@ void CompositeQueue::receivePacket(Packet& pkt)
             //strip packet the arriving packet - low priority queue is full
             //cout << "B [ " << _enqueued_low.size() << " " << _enqueued_high.size() << " ] STRIP" << endl;
             auditLoss(pkt, false);
+            if (auto* queue = diagnosis(pkt))
+                RtxDiagnosis::get()->trimmed(*queue, static_cast<const UecDataPacket&>(pkt), false, eventlist().now());
             pkt.strip_payload(_trim_size);
             //cout << "CQ trim at " << _nodename << endl;
             _num_stripped++;

@@ -131,6 +131,7 @@ set(SOURCE_FILES
     atlahs_dragonfly_api.cpp
     rank_placement.cpp
     messagelet_config.cpp
+    rtx_diagnosis.cpp
     network_decision.cpp
     group_routing_agent.cpp
     routing_demand_policy.cpp
@@ -190,7 +191,7 @@ if (ENABLE_TESTS OR ENABLE_NETWORK_DECISION_TESTS)
     endforeach()
     add_test(NAME network_decision_transparent_test COMMAND network_decision_test transparent)
     set_tests_properties(network_decision_transparent_test PROPERTIES TIMEOUT 30)
-    foreach(ENTRY_TEST entry entry_admission priority_dequeue)
+    foreach(ENTRY_TEST entry entry_admission priority_dequeue rtx_diagnosis)
         add_test(NAME network_decision_${ENTRY_TEST}_test COMMAND network_decision_test ${ENTRY_TEST})
         set_tests_properties(network_decision_${ENTRY_TEST}_test PROPERTIES TIMEOUT 30)
     endforeach()

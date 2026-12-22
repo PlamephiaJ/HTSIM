@@ -225,6 +225,11 @@ int main(int argc, char** argv) {
         } else if (!strcmp(argv[i], "-cwnd")) {
             cwnd_b = (mem_b)std::stoi(argv[i + 1]);
             i++;
+        } else if (!strcmp(argv[i], "-min_rto_us")) {
+            const auto value = std::stoul(argv[i + 1]);
+            if (!value || value > 1000000) throw std::invalid_argument("-min_rto_us must be in [1, 1000000]");
+            UecSrc::setMinRTO(static_cast<uint32_t>(value));
+            i++;
         } else if (!strcmp(argv[i], "-q")) {
             queuesize = (mem_b)std::stoi(argv[i + 1]);
             i++;
@@ -356,6 +361,11 @@ int main(int argc, char** argv) {
             CompositeQueue::enableServiceAudit(config.logging.queue_service);
         if (!config.logging.retransmissions.empty())
             UecSrc::enableRetransmissionLog(config.logging.retransmissions);
+        if (!config.logging.rtx_diagnosis.empty())
+            RtxDiagnosis::enable(config.logging.rtx_diagnosis, config.logging.rtx_diagnosis_window_us,
+                                 config.logging.rtx_diagnosis_sample);
+        if (config.scheduling.fifo_delay_feedback) UecSrc::_fifo_delay_feedback = true;
+        if (RtxDiagnosis::get() || UecSrc::_fifo_delay_feedback) CompositeQueue::enableWaitTracking();
         if (config.routing.network_decision != "none" &&
             ((routing_strategy != DragonflySwitch::SOURCE && !entry) || goal_filename.empty())) {
             throw std::logic_error("Messagelet network decision requires -routing SOURCE and -goal, or -routing ENTRY_SWITCH with runtime.routing_mode ENTRY_SWITCH");

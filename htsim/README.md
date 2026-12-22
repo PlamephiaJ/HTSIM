@@ -596,6 +596,35 @@ On overflow, the buffer can evict the newest waiting data packet if that makes
 enough room. Omitting `scheduling.priority_dequeue` or setting it to `false`
 keeps FIFO data service. Soft Claim can be toggled independently.
 
+### Rerouting retransmissions
+
+`routing.reroute_retransmissions: true` gives every retransmitted copy a fresh decision at the
+entry switch, instead of sending it back along the path on which it was trimmed. Its commitment
+moves from the original corridor to the new one; its service priority does not change. It needs
+`ENTRY_SWITCH` with a network decision and no Soft Claim, and works with FIFO and priority queues.
+It is part of the main scheme since Exp10.4, but off by default so that earlier configurations
+keep their behaviour.
+
+### Diagnosing trims and retransmissions
+
+All options below are off by default and leave results unchanged when omitted.
+
+`logging.rtx_diagnosis` (a file prefix, `ENTRY_SWITCH` only) writes aggregated,
+read-only statistics: trims per packet and congestion-control branches per flow,
+congestion episodes and their upstreams per queue, whether a queue had drained when
+a retransmission returned to it, time windows, and all events of a sample of flows.
+`logging.rtx_diagnosis_window_us` (100) and `logging.rtx_diagnosis_sample` (2000, every
+n-th GOAL flow) set the resolution. File formats are listed in `rtx_diagnosis.h`.
+
+The following options change one mechanism at a time, to test what causes
+retransmissions. They are diagnostic interventions, not proposed algorithms.
+
+| Option | Effect |
+|---|---|
+| `scheduling.priority_source: "random"` | One fixed pseudo-random score per flow instead of the DAG strategy |
+| `scheduling.fifo_delay_feedback: true` | NSCC sees the delay a packet would have had with first-come-first-served queues; needs `priority_dequeue` |
+| `-min_rto_us N` | Minimum retransmission timeout (default 100) |
+
 ### Optional DAG-aware Soft Claim
 
 Soft Claim is disabled by default. For `ENTRY_SWITCH` with

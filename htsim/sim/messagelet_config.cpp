@@ -93,6 +93,9 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
         config.routing.soft_claim.beta = beta;
     }
     readOptional(tree, "scheduling.priority_dequeue", config.scheduling.priority_dequeue, filename);
+    readOptional(tree, "scheduling.priority_source", config.scheduling.priority_source, filename);
+    readOptional(tree, "scheduling.fifo_delay_feedback", config.scheduling.fifo_delay_feedback, filename);
+    readOptional(tree, "routing.reroute_retransmissions", config.routing.reroute_retransmissions, filename);
     readOptional(tree, "logging.trace_decisions", config.logging.trace_decisions, filename);
     if (tree.get_child_optional("logging.gra_events")) {
         bool gra_events = false;
@@ -102,6 +105,9 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
     readOptional(tree, "logging.priority_history", config.logging.priority_history, filename);
     readOptional(tree, "logging.queue_service", config.logging.queue_service, filename);
     readOptional(tree, "logging.retransmissions", config.logging.retransmissions, filename);
+    readOptional(tree, "logging.rtx_diagnosis", config.logging.rtx_diagnosis, filename);
+    readOptional(tree, "logging.rtx_diagnosis_window_us", config.logging.rtx_diagnosis_window_us, filename);
+    readOptional(tree, "logging.rtx_diagnosis_sample", config.logging.rtx_diagnosis_sample, filename);
     readOptional(tree, "estimation.implementation", config.estimation.implementation, filename);
 
     if (schema_version != kSchemaVersion) {
@@ -129,6 +135,21 @@ void MessageletConfig::validate() const {
     if (scheduling.priority_dequeue &&
         (runtime.mode != Mode::Label || runtime.routing_mode != RoutingMode::ENTRY_SWITCH))
         throw std::invalid_argument("Priority dequeue requires label ENTRY_SWITCH");
+    if (scheduling.priority_source != "strategy" && scheduling.priority_source != "random")
+        throw std::invalid_argument("Unsupported scheduling.priority_source '" + scheduling.priority_source + "'");
+    if (!scheduling.priority_dequeue && (scheduling.randomPriority() || scheduling.fifo_delay_feedback))
+        throw std::invalid_argument("priority_source 'random' and fifo_delay_feedback require priority_dequeue");
+    if (scheduling.randomPriority() && routing.soft_claim.enabled)
+        throw std::invalid_argument("priority_source 'random' is not supported with soft claim");
+    if (routing.reroute_retransmissions &&
+        (runtime.routing_mode != RoutingMode::ENTRY_SWITCH || routing.network_decision == "none" ||
+         routing.soft_claim.enabled))
+        throw std::invalid_argument("routing.reroute_retransmissions requires ENTRY_SWITCH with a network decision "
+                                    "and no soft claim");
+    if (!logging.rtx_diagnosis.empty() &&
+        (runtime.routing_mode != RoutingMode::ENTRY_SWITCH || !logging.rtx_diagnosis_window_us ||
+         !logging.rtx_diagnosis_sample))
+        throw std::invalid_argument("logging.rtx_diagnosis requires ENTRY_SWITCH, a positive window and sample");
     if (runtime.routing_mode != RoutingMode::SOURCE && runtime.routing_mode != RoutingMode::ENTRY_SWITCH)
         throw std::invalid_argument("Unsupported runtime routing_mode");
     if (runtime.mode == Mode::Transparent && runtime.routing_mode == RoutingMode::ENTRY_SWITCH)

@@ -74,6 +74,8 @@ public:
     // Entry switches can see the same original packet again after a drop.
     void bindPacketOnce(Messagelet messagelet, uint64_t seqno, uint64_t payload_bytes);
     void admitted(Corridor corridor, const Packet& packet);
+    // Stop counting a bound packet towards its messagelet's corridor: its next copy goes elsewhere.
+    void releasePacket(uint64_t transport_flow_id, uint64_t seqno);
     void setTrace(bool enabled) { _trace = enabled; }
     void setEventTrace(bool enabled) { _trace_events = enabled; }
     // Append one CSV row per committed service priority to path (shared by all GRAs).
@@ -100,6 +102,7 @@ private:
     RoutingPriorityStrategy::Estimates _priority_estimates;
     void tracePreferences(const char* reason, std::optional<Messagelet> trigger,
                           const std::map<Messagelet, std::optional<Corridor>>& preferences);
+    void enter(uint64_t transport_flow_id, uint64_t seqno, std::optional<Corridor> through, const char* action);
     void removeDemand(Messagelet messagelet, const char* action);
     void traceDemand(const char* action, Messagelet messagelet) const;
     struct PacketState { Messagelet messagelet; uint64_t bytes; bool entered = false; };
