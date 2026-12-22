@@ -70,7 +70,7 @@ The default topology. Specify a `.topo` file with `-topo`, or omit it to use a d
 
 Uses `-basepath` to point to a topology directory containing `dragonfly.topo`, `dragonfly.adjlist`, and a `host_table/` folder. Pre-generated assets are in `topologies/dragonfly/` (e.g., `p3a6h3`, `p4a8h4`).
 
-Routing strategies: `MINIMAL`, `VALIANT`, `UGAL_L`, `SOURCE`
+Routing strategies: `MINIMAL`, `VALIANT`, `UGAL_L`, `UGAL_G`, `SOURCE`, `ENTRY_SWITCH`
 
 ```bash
 ./htsim_uec_df -basepath htsim/sim/datacenter/topologies/dragonfly/p3a6h3 -tm traffic.tm -routing MINIMAL -q 88

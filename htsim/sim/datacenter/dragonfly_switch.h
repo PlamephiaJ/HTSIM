@@ -18,7 +18,7 @@ class DragonflyTopology;
 class DragonflySwitch : public Switch {
 public:
     enum SwitchType { NONE = 0, GENERAL = 1 };
-    enum RoutingStrategy { MINIMAL = 0, VALIANT = 1, UGAL_L = 2, SOURCE = 3, ENTRY_SWITCH = 4 };
+    enum RoutingStrategy { MINIMAL = 0, VALIANT = 1, UGAL_L = 2, SOURCE = 3, ENTRY_SWITCH = 4, UGAL_G = 5 };
 
     DragonflySwitch(EventList& event_list,
                     std::string name,
@@ -66,6 +66,11 @@ public:
     // Sampling uses a dedicated RNG, so the native UGAL sequence is untouched.
     UgalDecision egressUgalDecision(uint32_t src_switch, uint32_t dst_switch,
                                     const PressureQuery& pressure, uint32_t candidates);
+    // UGAL-G (Kim et al., ISCA 2008), decided once per packet at the source switch: compare
+    // the minimal path with one random non-minimal one by hop count times the queue of
+    // the global channel each uses, wherever in the source group that channel attaches.
+    // Reading other switches' queues has no delay: an idealised baseline, not a protocol.
+    UgalDecision globalUgalDecision(uint32_t src_switch, uint32_t dst_switch);
 
     static void set_config(RoutingStrategy routing_strategy,
                            bool trim_disable,
@@ -104,6 +109,7 @@ private:
     uint32_t get_next_switch_valiant(uint32_t this_switch,
                                      uint32_t src_switch,
                                      uint32_t dst_switch);
+    uint32_t get_next_switch_ugal_g(Packet& pkt, uint32_t src_switch, uint32_t dst_switch);
     uint32_t get_next_switch_source(uint32_t this_switch,
                                     uint32_t src_switch,
                                     uint32_t dst_switch,

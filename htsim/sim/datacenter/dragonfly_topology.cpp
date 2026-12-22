@@ -372,7 +372,8 @@ simtime_picosec DragonflyTopology::get_max_rtt(DragonflySwitch::RoutingStrategy 
         case DragonflySwitch::SOURCE:
         case DragonflySwitch::ENTRY_SWITCH:
         case DragonflySwitch::VALIANT:
-        case DragonflySwitch::UGAL_L: {
+        case DragonflySwitch::UGAL_L:
+        case DragonflySwitch::UGAL_G: {
             // Worst case routing
             // Data: (3,2), Ack: (2,1)
             data = (1 * (t_delay_data_host + _link_latency_host)) +

@@ -248,6 +248,81 @@ void checkEgressCandidates() {
     events.setEndtime(0);
 }
 
+// Same p4a2h2 case as above, driven through getNextHop() with real queue occupancy.
+void checkUgalG() {
+    auto& events = EventList::getTheEventList();
+    DragonflySwitch::set_config(DragonflySwitch::UGAL_G, false, 64);
+    using Channel = std::pair<uint32_t, uint32_t>;
+    const Channel min_c{0, 3}, shared{0, 5}, own6{1, 6}, own8{1, 8};
+    const mem_b busy = 100 * 1024;
+    PacketFlow flow(nullptr);
+    Route empty;
+    // Global channels used by `packets` packets from host 4 (SW1) to host 12 (SW3).
+    auto channels = [&](const std::map<Channel, mem_b>& sizes, unsigned packets = 200) {
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        std::vector<std::unique_ptr<SizedQueue>> owned;
+        for (const auto& [c, bytes] : sizes) {
+            auto*& queue = topology.queues_switch_switch[c.first][c.second];
+            owned.push_back(std::make_unique<SizedQueue>(events, bytes));
+            owned.back()->setRemoteEndpoint(queue->getRemoteEndpoint());
+            queue = owned.back().get();
+        }
+        auto next = [&](uint32_t at, Packet& packet) {
+            auto* first = topology.switches[at]->getNextHop(packet, nullptr)->at(0);
+            for (uint32_t to = 0; to < 10; ++to)
+                if (topology.queues_switch_switch[at][to] == first) return to;
+            throw std::logic_error("packet left the switch fabric");
+        };
+        std::map<Channel, unsigned> used;
+        for (unsigned i = 0; i < packets; ++i) {
+            auto* packet = UecDataPacket::newpkt(flow, empty, i, 4160, UecDataPacket::DATA_PULL, 0, 12);
+            packet->set_src(4);
+            packet->set_pathid(i);
+            uint32_t at = 1, hops = 0;
+            while (at != 3) {
+                const uint32_t to = next(at, *packet);
+                if (at / 2 == 0 && to / 2 != 0) ++used[{at, to}];
+                at = to;
+                assert(++hops <= 5);
+            }
+            assert(packet->pathid() == i); // transport entropy is untouched
+            packet->free();
+        }
+        unsigned total = 0;
+        for (const auto& item : used) total += item.second;
+        assert(total == packets); // each packet leaves the source group exactly once
+        return used;
+    };
+    // Congestion only on SW0's channel, which SW1 cannot see locally: every packet leaves it,
+    // and the one random candidate covers all three alternatives.
+    const auto detour = channels({{min_c, busy}});
+    assert(detour.size() == 3 && !detour.count(min_c));
+    // The local queue SW1 -> SW0 is not a global channel and must not matter.
+    assert(channels({{Channel{1, 0}, busy}}) == (std::map<Channel, unsigned>{{min_c, 200}}));
+    // All idle, or all equally busy: ties and longer paths stay minimal.
+    assert(channels({}).at(min_c) == 200);
+    assert(channels({{min_c, busy}, {shared, busy}, {own6, busy}, {own8, busy}}).at(min_c) == 200);
+    // Hop weighting: 2 hops minimal, SW1 -> SW8 2 hops, SW0 -> SW5 4 hops.
+    const auto weighted = channels({{min_c, 10000}, {shared, 5000}, {own6, busy}, {own8, 9999}});
+    assert(weighted.size() == 2 && weighted.count(min_c) && weighted.count(own8));
+    // Same-group and ACK traffic is minimal whatever the queues say.
+    DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+    topology.construct_topology(4, 2, 2);
+    auto* local = UecDataPacket::newpkt(flow, empty, 0, 4160, UecDataPacket::DATA_PULL, 0, 0);
+    local->set_src(4);
+    assert(topology.switches[1]->getNextHop(*local, nullptr)->at(0) == topology.queues_switch_switch[1][0]);
+    // An egress switch must never guess a channel, including for a recycled packet.
+    local->free();
+    auto* stray = UecDataPacket::newpkt(flow, empty, 0, 4160, UecDataPacket::DATA_PULL, 0, 12);
+    stray->set_src(4);
+    bool rejected = false;
+    try { topology.switches[0]->getNextHop(*stray, nullptr); }
+    catch (const std::logic_error&) { rejected = true; }
+    assert(rejected);
+    stray->free();
+}
+
 struct PacketRecord {
     uint64_t seqno;
     uint32_t path_id;
@@ -722,6 +797,7 @@ int main(int argc, char** argv) {
     checkUgalCosts();
     checkGroupCommitments();
     checkEgressCandidates();
+    checkUgalG();
     auto granularity = MessageletRuntime::Granularity::Messagelet;
     if (argc > 1 && std::string(argv[1]) == "flow")
         granularity = MessageletRuntime::Granularity::Flow;

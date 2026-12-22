@@ -121,9 +121,17 @@ class Packet {
         return _pathid;
     }
 
-    inline void set_pathid(uint32_t p) { _pathid = p; _source_route_waypoint_reached = false; }
+    inline void set_pathid(uint32_t p) {
+        _pathid = p;
+        _source_route_waypoint_reached = false;
+        _ugal_global_hop = UINT32_MAX;
+    }
     inline bool source_route_waypoint_reached() const { return _source_route_waypoint_reached; }
     inline void set_source_route_waypoint_reached() { _source_route_waypoint_reached = true; }
+    // Dragonfly UGAL_G: remote switch of the global channel chosen at the source switch,
+    // UINT32_MAX until then. Kept apart from pathid, which stays the transport's entropy.
+    inline uint32_t ugal_global_hop() const { return _ugal_global_hop; }
+    inline void set_ugal_global_hop(uint32_t remote_switch) { _ugal_global_hop = remote_switch; }
     inline uint32_t hop_count() const { return _hop_count; }
     inline void set_hop_count(uint32_t hop_count) { _hop_count = hop_count; }
     inline void increment_hop_count() { _hop_count++; }
@@ -197,6 +205,7 @@ class Packet {
     uint32_t _dst; //used for packets that do not have a route in switched networks.    
     uint32_t _pathid;  //used for ECMP hashing.
     bool _source_route_waypoint_reached = false;
+    uint32_t _ugal_global_hop = UINT32_MAX;
     uint32_t _hop_count; //used for low-diameter topologies
     packet_direction _direction; //used to avoid loop in FatTrees.   
 

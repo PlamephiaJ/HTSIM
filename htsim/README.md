@@ -101,7 +101,14 @@ Dragonfly topologies use a two-level direct-connect structure organized in group
 
 Binary: `htsim_uec_df`
 
-Supported routing strategies: `MINIMAL`, `VALIANT`, `UGAL_L`, `SOURCE`
+Supported routing strategies: `MINIMAL`, `VALIANT`, `UGAL_L`, `UGAL_G`, `SOURCE`, `ENTRY_SWITCH`
+
+`UGAL_G` is the idealised UGAL-G of Kim et al. (ISCA 2008). For each packet the source
+switch compares the minimal path with one random non-minimal path, using hop count times
+the queue of the *global channel* each path takes, even when that channel attaches to
+another switch of the group. Those remote queues are read with no delay. The chosen
+channel then stays fixed for that packet. `UGAL_L` reads only the deciding switch's own
+queues and decides again at every hop. Same-group traffic is routed minimally.
 
 Dragonfly accepts `-seed <uint32>` (global simulator RNG, default `13`) and
 `-routing_seed <uint32>` (each Dragonfly switch's Valiant/UGAL candidate RNG,

@@ -43,7 +43,7 @@ void MessageletRuntime::submit(const SendEvent& event, graph_node_properties nod
         throw std::logic_error("Dragonfly topology not set");
     }
     if (transparent() && DragonflySwitch::get_routing_strategy() == DragonflySwitch::SOURCE) {
-        throw std::logic_error("Transparent runtime requires switch routing MINIMAL, VALIANT or UGAL_L");
+        throw std::logic_error("Transparent runtime requires switch routing MINIMAL, VALIANT, UGAL_L or UGAL_G");
     }
 
     if (entrySwitchRouting() != (DragonflySwitch::get_routing_strategy() == DragonflySwitch::ENTRY_SWITCH)) {

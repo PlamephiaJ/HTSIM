@@ -351,6 +351,35 @@ DragonflySwitch::UgalDecision DragonflySwitch::egressUgalDecision(uint32_t src_s
     return decision;
 }
 
+DragonflySwitch::UgalDecision DragonflySwitch::globalUgalDecision(uint32_t src_switch,
+                                                                 uint32_t dst_switch) {
+    const auto global_queue = [&](uint32_t first, uint32_t second) -> double {
+        // `first` is the egress switch when it lies in this group, else the remote switch.
+        const bool local_first = first / _a == src_switch / _a;
+        const Queue* queue = local_first ? _topo->queues_switch_switch[first][second]
+                                         : _topo->queues_switch_switch[src_switch][first];
+        return queue->queuesize();
+    };
+    return egressUgalDecision(src_switch, dst_switch, global_queue, 1);
+}
+
+uint32_t DragonflySwitch::get_next_switch_ugal_g(Packet& pkt, uint32_t src_switch, uint32_t dst_switch) {
+    const uint32_t group = _id / _a;
+    // Only the source group chooses a global channel. Traffic within a group has none to
+    // balance and stays minimal, as does everything after the first global hop.
+    if (group != src_switch / _a || group == dst_switch / _a)
+        return get_next_switch_minimal(_id, dst_switch);
+    if (_id != src_switch) {
+        if (!_neighbours.count(pkt.ugal_global_hop()))
+            throw std::logic_error("UGAL_G packet has no global channel at this egress switch");
+        return pkt.ugal_global_hop();
+    }
+    const auto decision = globalUgalDecision(src_switch, dst_switch);
+    pkt.set_ugal_global_hop(decision.next_switch / _a == group ? decision.second_switch
+                                                               : decision.next_switch);
+    return decision.next_switch;
+}
+
 DragonflySwitch::UgalDecision DragonflySwitch::previewUgalDecision(
     uint32_t src_switch, uint32_t dst_switch, const PressureQuery& pressure) {
     const auto saved = _generator;
@@ -496,6 +525,9 @@ Route* DragonflySwitch::getNextHop(Packet& pkt, BaseQueue* ingress_port) {
             const auto decision = ugalDecision(src_switch, dst_switch);
             return get_fib_entry(decision.next_switch)->getEgressPort();
         }
+
+        case UGAL_G:
+            return get_fib_entry(get_next_switch_ugal_g(pkt, src_switch, dst_switch))->getEgressPort();
 
         case ENTRY_SWITCH:
             // Credit, probes and RTS do not carry original messagelet data.

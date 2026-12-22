@@ -91,6 +91,8 @@ int main(int argc, char** argv) {
                 routing_strategy = DragonflySwitch::VALIANT;
             } else if (!strcmp(argv[i + 1], "UGAL_L")) {
                 routing_strategy = DragonflySwitch::UGAL_L;
+            } else if (!strcmp(argv[i + 1], "UGAL_G")) {
+                routing_strategy = DragonflySwitch::UGAL_G;
             } else if (!strcmp(argv[i + 1], "SOURCE")) {
                 routing_strategy = DragonflySwitch::SOURCE;
             } else if (!strcmp(argv[i + 1], "ENTRY_SWITCH")) {
@@ -346,7 +348,7 @@ int main(int argc, char** argv) {
             throw std::logic_error("runtime.routing_mode and -routing must agree on ENTRY_SWITCH");
         if (config.runtime.mode == MessageletConfig::Mode::Transparent &&
             (routing_strategy == DragonflySwitch::SOURCE || entry || goal_filename.empty())) {
-            throw std::logic_error("Transparent runtime requires -goal and switch routing MINIMAL, VALIANT or UGAL_L");
+            throw std::logic_error("Transparent runtime requires -goal and switch routing MINIMAL, VALIANT, UGAL_L or UGAL_G");
         }
         if (!config.logging.priority_history.empty())
             GroupRoutingAgent::openPriorityHistory(config.logging.priority_history);
