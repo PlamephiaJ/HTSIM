@@ -40,3 +40,6 @@ agent_context/
 
 # Local Gmail credentials
 /notify.ini
+
+# Sibling ATLAHS checkout docked here; it is its own git repository
+/atlahs/
