@@ -162,7 +162,41 @@ void checkGroupCommitments() {
     assert(gra.snapshot().messagelets.empty());
     // Already-admitted data must not reappear in R after later trimming.
     assert(gra.snapshot().version == 5); // two commits, three unique admissions
+    // Packet records are dropped with a finished messagelet. A late copy, and a rerouted
+    // retransmission binding again, must still change nothing.
+    queue.receivePacket(*packet(first, 0, true));
+    gra.bindPacketOnce(m1, 0, 4096);
+    queue.receivePacket(*packet(first, 0, true));
+    assert(gra.query(corridor).r_bytes == 0 && gra.snapshot().version == 5);
+    // Two messagelets of one flow: finishing the first keeps the records of the second.
+    PacketFlow shared(nullptr);
+    const GroupRoutingAgent::Messagelet part0{0, shared.flow_id(), 0}, part1{0, shared.flow_id(), 1};
+    gra.commit(part0, corridor, 4096);
+    gra.commit(part1, corridor, 4096);
+    gra.bindPacketOnce(part0, 0, 4096);
+    gra.bindPacketOnce(part1, 1, 4096);
+    queue.receivePacket(*packet(shared, 0));
+    assert(gra.remaining(part0) == 0 && gra.remaining(part1) == 4096);
+    queue.receivePacket(*packet(shared, 0, true));
+    assert(gra.remaining(part1) == 4096);
+    queue.receivePacket(*packet(shared, 1));
+    assert(gra.remaining(part1) == 0 && gra.query(corridor).r_bytes == 0);
     events.setEndtime(0);
+}
+
+void checkGrowingModularVector() {
+    GrowingModularVector<uint8_t, 1024> growing(7);
+    ModularVector<uint8_t, 1024> fixed(7);
+    assert(growing.allocated() == 0);
+    growing[3] = fixed[3] = 1;
+    assert(growing.allocated() == 64);
+    growing[200] = fixed[200] = 2;
+    assert(growing.allocated() == 256);
+    growing[1024 + 5] = fixed[1024 + 5] = 3; // sequence numbers wrap around
+    assert(growing.allocated() == 256);
+    growing[4294967295u] = fixed[4294967295u] = 4;
+    assert(growing.allocated() == 1024);
+    for (unsigned i = 0; i < 4096; ++i) assert(growing[i] == fixed[i]);
 }
 
 // p4a2h2 (5 groups): host 4 on SW1 sends to host 12 on SW3. Minimal is SW1 -> SW0 -> SW3,
@@ -951,6 +985,7 @@ int main(int argc, char** argv) {
     assert(rejected);
     checkUgalCosts();
     checkGroupCommitments();
+    checkGrowingModularVector();
     checkEgressCandidates();
     checkUgalG();
     auto granularity = MessageletRuntime::Granularity::Messagelet;

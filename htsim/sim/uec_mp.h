@@ -30,6 +30,8 @@ public:
      * @param uint64_t cur_cwnd_in_pkts The current congestion window in packets.
      */
     virtual uint32_t nextEntropy(uint64_t seq_sent, uint64_t cur_cwnd_in_pkts) = 0;
+    /** The flow will send nothing more: free what only later packets would use. */
+    virtual void flowFinished() {}
 protected:
     bool _debug;
     string _debug_tag;
@@ -71,6 +73,7 @@ public:
     void processEv(uint32_t path_id, PathFeedback feedback) override;
     uint32_t nextEntropy(uint64_t seq_sent, uint64_t cur_cwnd_in_pkts) override;
     optional<uint32_t> nextEntropyRecycle();
+    void flowFinished() override { _next_pathid.clear(); }
 private:
     uint16_t _no_of_paths;
     uint32_t _crt_path;
@@ -97,6 +100,7 @@ public:
     void processEv(uint32_t path_id, PathFeedback feedback) override;
     uint32_t nextEntropy(uint64_t seq_sent, uint64_t cur_cwnd_in_pkts) override;
     void set_debug_tag(string debug_tag) override;
+    void flowFinished() override { _reps_legacy.flowFinished(); }
 private:
     UecMpBitmap _bitmap;
     UecMpRepsLegacy _reps_legacy;

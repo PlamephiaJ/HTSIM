@@ -85,7 +85,7 @@ public:
 private:
     friend class DragonflyTopology;
     std::shared_ptr<const GraStaticGraph> _static_graph;
-    std::unique_ptr<GraExecutionProgress> _execution_progress;
+    std::shared_ptr<GraExecutionProgress> _execution_progress; // see DragonflyTopology::initializeGraStaticGraphs
     void log(const char* action, Messagelet messagelet, const Commitment& state,
              uint64_t bytes, std::optional<uint64_t> seqno = std::nullopt) const;
     DragonflyTopology& _topology;

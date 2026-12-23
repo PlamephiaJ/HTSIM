@@ -1021,6 +1021,12 @@ bool UecSrc::checkFinished(UecDataPacket::seq_t cum_ack) {
              << " rtx_queue " << _rtx_queue.size()
              << " done_sending " << _done_sending << endl;
 
+    if (_done_sending && !_msg_tracker.has_value() && _tx_bitmap.empty() && _rtx_queue.empty() && _backlog == 0) {
+        // Nothing is left to send, and late ACKs and NACKs find no send record, so these per-packet
+        // records are never read again. The source itself lives until the end of the simulation.
+        if (!RtxDiagnosis::get()) _rtx_times.clear(); // the diagnosis still classifies late NACKs with it
+        _mp->flowFinished();
+    }
     return _done_sending;
 }
 

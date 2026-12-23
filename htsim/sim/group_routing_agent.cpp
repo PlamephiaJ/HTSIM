@@ -340,6 +340,7 @@ void GroupRoutingAgent::bindPacket(Messagelet m, uint64_t seqno, uint64_t bytes)
 
 void GroupRoutingAgent::bindPacketOnce(Messagelet m, uint64_t seqno, uint64_t bytes) {
     const auto& commitment = _commitments.at(m);
+    if (!commitment.remaining_bytes) return; // every original packet is accounted for; see enter()
     const auto found = _packets.find({commitment.transport_flow_id, seqno});
     if (found == _packets.end()) {
         bindPacket(m, seqno, bytes);
@@ -373,6 +374,13 @@ void GroupRoutingAgent::enter(uint64_t transport_flow_id, uint64_t seqno, std::o
     _remaining.at(commitment.corridor) -= p.bytes;
     ++_version;
     log(action, p.messagelet, commitment, p.bytes, seqno);
+    if (commitment.remaining_bytes) return;
+    // All of the messagelet's packets have entered, so later copies change nothing. Dropping their
+    // records bounds memory by the messagelets in progress instead of by all packets ever sent.
+    const auto messagelet = p.messagelet;
+    for (auto it = _packets.lower_bound({transport_flow_id, 0});
+         it != _packets.end() && it->first.first == transport_flow_id;)
+        it = it->second.messagelet == messagelet ? _packets.erase(it) : std::next(it);
 }
 
 void GroupRoutingAgent::log(const char* action, Messagelet m, const Commitment& state,

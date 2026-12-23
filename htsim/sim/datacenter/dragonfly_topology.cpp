@@ -401,15 +401,17 @@ linkspeed_bps DragonflyTopology::get_linkspeed() {
     return _link_speed_global;
 }
 
-void DragonflyTopology::initializeGraStaticGraphs(std::vector<GraStaticGraph::Dag> dags) {
+void DragonflyTopology::initializeGraStaticGraphs(std::vector<GraStaticGraph::Dag> dags, bool share_progress) {
     if (_group_agents.empty()) throw std::logic_error("GRA groups have not been constructed");
     if (_group_agents.front()->_static_graph)
         throw std::logic_error("GRA static graphs are already initialized");
     auto result = GraStaticGraph::build(std::move(dags), _link_speed_global);
     auto versions = std::make_shared<GraExecutionProgress::ConfirmationVersions>(result->componentCount());
+    _shared_progress = share_progress;
     for (auto& agent : _group_agents) {
         agent->_static_graph = result;
-        agent->_execution_progress = std::make_unique<GraExecutionProgress>(result, versions);
+        agent->_execution_progress = share_progress && agent != _group_agents.front() ?
+            _group_agents.front()->_execution_progress : std::make_shared<GraExecutionProgress>(result, versions);
     }
 }
 
@@ -417,6 +419,7 @@ void DragonflyTopology::reportHostProgress(uint32_t host, const GraProgressRepor
     if (host >= _no_hosts) throw std::invalid_argument("GRA progress source host is outside topology");
     const uint32_t source_group = get_host_switch(host) / _a;
     _group_agents.at(source_group)->receiveProgress(report);
+    if (_shared_progress) return;
     // Current ground-truth model: freely share received reports, without
     // reading scheduler state or modeling any group synchronization protocol.
     for (uint32_t group = 0; group < _group_agents.size(); ++group)

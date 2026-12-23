@@ -699,7 +699,7 @@ class UecSink : public DataReceiver {
     uint8_t _rcv_cwnd_pen;
 
     Trigger* _end_trigger;
-    ModularVector<uint8_t, uecMaxInFlightPkts>
+    GrowingModularVector<uint8_t, uecMaxInFlightPkts>
         _epsn_rx_bitmap;  // list of packets above a hole, that we've received
 
     uint32_t _out_of_order_count;

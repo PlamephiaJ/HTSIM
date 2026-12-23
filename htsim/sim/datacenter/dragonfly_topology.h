@@ -61,7 +61,10 @@ public:
 
     uint32_t get_host_switch(uint32_t src) { return (src / _p); }
     GroupRoutingAgent& groupRoutingAgent(uint32_t group) { return *_group_agents.at(group); }
-    void initializeGraStaticGraphs(std::vector<GraStaticGraph::Dag> dags);
+    // Every group receives every report at once, so all views always agree. share_progress keeps one
+    // view for all groups instead of a copy each. It requires that no group reacts to single
+    // reports, i.e. no demand policy (Soft Claim).
+    void initializeGraStaticGraphs(std::vector<GraStaticGraph::Dag> dags, bool share_progress = false);
     void enablePriorityDequeue();
     void reportHostProgress(uint32_t host, const GraProgressReport& report);
     uint32_t get_p() { return _p; }
@@ -90,6 +93,7 @@ public:
 
 private:
     std::vector<std::unique_ptr<GroupRoutingAgent>> _group_agents;
+    bool _shared_progress = false;
     void init_group_agents();
     uint32_t _p, _a, _h;
     mem_b _queue_size;

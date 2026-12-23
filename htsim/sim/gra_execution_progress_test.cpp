@@ -156,6 +156,24 @@ void checkHostGroundTruth() {
     }
     assert(&topology.groupRoutingAgent(0).executionProgress() !=
            &topology.groupRoutingAgent(1).executionProgress()); // independent storage
+
+    // Without Soft Claim every group sees the same reports at the same time: one shared view.
+    DragonflyTopology sharing(COMPOSITE, 1000000, nullptr, &events);
+    sharing.construct_topology(2, 4, 2);
+    sharing.initializeGraStaticGraphs({fixture()}, true);
+    sharing.reportHostProgress(0, {0, 0, 10, TaskEvent::START, 1, 10});
+    sharing.reportHostProgress(sharing.get_no_hosts() - 1, {0, 1, 20, TaskEvent::START, 1, 11});
+    sharing.reportHostProgress(0, {0, 0, 10, TaskEvent::FINISH, 2, 50});
+    sharing.reportHostProgress(sharing.get_no_hosts() - 1, {0, 1, 20, TaskEvent::FINISH, 2, 50});
+    const auto& separate = topology.groupRoutingAgent(0).executionProgress();
+    for (uint32_t group = 0; group < sharing.get_no_groups(); ++group) {
+        const auto& progress = sharing.groupRoutingAgent(group).executionProgress();
+        assert(&progress == &sharing.groupRoutingAgent(0).executionProgress());
+        assert(progress.lastVersion(0) == 2 && progress.lastVersion(1) == 2);
+        assert(progress.confirmedEvents() == separate.confirmedEvents());
+        assert(progress.eventTime({0, 0, Event::FINISH}) == separate.eventTime({0, 0, Event::FINISH}));
+        assert(atFrontier(progress, 1, Event::START) && atFrontier(progress, 2, Event::START));
+    }
 }
 } // namespace
 

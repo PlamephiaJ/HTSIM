@@ -32,6 +32,11 @@ uint64_t routingUnitSize(MessageletConfig::Granularity granularity,
     }
     throw std::invalid_argument("Unsupported runtime granularity");
 }
+
+bool traceGraProgress() {
+    const char* trace = std::getenv("HTSIM_TRACE_GRA_PROGRESS");
+    return trace && std::string(trace) == "1";
+}
 } // namespace
 
 MessageletRuntime::MessageletRuntime(AtlahsDragonflyApi& goal_runtime)
@@ -181,6 +186,7 @@ void MessageletRuntime::reportTaskProgress(uint32_t rank, uint32_t task_offset, 
                                           uint64_t event_time_ns, uint8_t nic) {
     auto* topology = _goal_runtime.getDragonflyTopology();
     if (!topology) throw std::logic_error("Dragonfly topology not set");
+    if (transparent() && !_static_graph_initialized) return; // see initializeGoalGraph
     auto& version = _rank_progress_versions[rank];
     if (version == std::numeric_limits<uint64_t>::max())
         throw std::overflow_error("Host progress report version exhausted");
@@ -189,8 +195,7 @@ void MessageletRuntime::reportTaskProgress(uint32_t rank, uint32_t task_offset, 
     const auto host = _goal_runtime.getHtsimNodeNumber(rank, nic);
     topology->reportHostProgress(host, report);
 
-    const char* trace = std::getenv("HTSIM_TRACE_GRA_PROGRESS");
-    if (trace && std::string(trace) == "1") {
+    if (traceGraProgress()) {
         const auto group = topology->get_host_switch(host) / topology->get_a();
         const auto& gra = topology->groupRoutingAgent(group);
         std::string frontier;
@@ -263,6 +268,8 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
     const auto& rank_dags = _flow_metadata.rank_dags;
     if (!rank_dags.empty() && (_config.runtime.dag_id || rank_dags.size() != parser.schedules.size()))
         throw std::invalid_argument("rank_dags requires one DAG ID per GOAL rank and no runtime.dag_id");
+    // Native switch routing reads neither the graph nor the progress reports; both are large.
+    if (transparent() && !traceGraProgress()) return;
 
     FlowRoutingConfig identities = _routing_config_loaded ? _routing_config : _flow_metadata;
     if (_routing_config_loaded && _flow_metadata_loaded) {
@@ -284,8 +291,9 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
     }
     auto graph = buildGraGoalGraph(parser, dagId(),
         (_routing_config_loaded || _flow_metadata_loaded) ? &identities : nullptr);
-    if (rank_dags.empty()) topology->initializeGraStaticGraphs({std::move(graph.dag)});
-    else topology->initializeGraStaticGraphs(partitionGraGoalDag(std::move(graph.dag), rank_dags));
+    const bool share_progress = !_config.routing.soft_claim.enabled;
+    if (rank_dags.empty()) topology->initializeGraStaticGraphs({std::move(graph.dag)}, share_progress);
+    else topology->initializeGraStaticGraphs(partitionGraGoalDag(std::move(graph.dag), rank_dags), share_progress);
     if (_config.scheduling.priority_dequeue) topology->enablePriorityDequeue();
     if (_config.routing.soft_claim.enabled ||
         (_config.scheduling.priority_dequeue && !_config.scheduling.randomPriority())) {

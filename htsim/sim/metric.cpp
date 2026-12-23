@@ -25,13 +25,21 @@ void CsvMetric::LogData(std::vector<std::string> data) {
     if (data.size() != columns_.size()) {
         throw std::runtime_error("Data size for metric " + name_ + " does not match column size");
     }
-    data_.push_back(data);
+    static constexpr size_t kBlockBytes = 1 << 20;
+    if (blocks_.empty() || blocks_.back().size() >= kBlockBytes) blocks_.emplace_back();
+    std::string& block = blocks_.back();
+    for (size_t i = 0; i < data.size(); i++) {
+        if (i) block += ',';
+        block += data[i];
+    }
+    block += '\n';
+    ++rows_;
 }
 
 // Exports the data to a CSV file in the specified directory.
 void CsvMetric::ExportData(std::string data_dir) {
     // Do not export if the metric is disabled or if there is no data.
-    if (!enable_ || data_.size() == 0) {
+    if (!enable_ || rows_ == 0) {
         return;
     }
     // Export data to a CSV file.
@@ -50,15 +58,7 @@ void CsvMetric::ExportData(std::string data_dir) {
     }
     file << std::endl;
     // Write data.
-    for (size_t i = 0; i < data_.size(); i++) {
-        for (size_t j = 0; j < data_[i].size(); j++) {
-            file << data_[i][j];
-            if (j < data_[i].size() - 1) {
-                file << ",";
-            }
-        }
-        file << std::endl;
-    }
+    for (const std::string& block : blocks_) file << block;
     // Close file.
     file.close();
 }
@@ -91,7 +91,7 @@ void TimeSeriesMetric::LogData(std::vector<std::string> data) {
         return;
     }
     if (logEveryNs_ > 0) {
-        if (data_.size() > 0 && nowNs - lastSampleTimeNs_ < logEveryNs_) {
+        if (rows_ > 0 && nowNs - lastSampleTimeNs_ < logEveryNs_) {
             return;
         } else {
             // lastSampleTimeNs_ is the nearest multiple of logEveryNs_ that is less than or equal

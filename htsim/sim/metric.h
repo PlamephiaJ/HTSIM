@@ -51,15 +51,15 @@ public:
 
     // Getters.
     virtual std::vector<std::string> columns() const { return columns_; }
-    const std::vector<std::vector<std::string>>& data() const { return data_; }
 
 
 protected:
     // Columns of the CSV file. Each column should have a name that describes the data.
     std::vector<std::string> columns_;
-    // Data logged in memory. Each element of the vector is a row of data corresponding to the
-    // columns.
-    std::vector<std::vector<std::string>> data_;
+    // Rows logged so far, already formatted as CSV lines and stored in blocks: a row of separate
+    // strings would take several times the size of the file.
+    std::vector<std::string> blocks_;
+    uint64_t rows_ = 0;
 };
 
 class TimeSeriesMetric : public CsvMetric {
