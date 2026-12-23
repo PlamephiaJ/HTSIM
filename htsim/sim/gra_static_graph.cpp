@@ -36,6 +36,52 @@ std::shared_ptr<const GraStaticGraph> GraStaticGraph::build(
     return std::shared_ptr<const GraStaticGraph>(new GraStaticGraph(std::move(dags), bps));
 }
 
+void GraStaticGraph::checkAcyclic(const Dag& dag) {
+    // Three slots per node. A COMP has no RECEIVE_START; its unused slot is never released or counted.
+    const size_t count = dag.nodes.size();
+    const auto slot = [&](size_t node, Event event) {
+        if (node >= count) throw std::invalid_argument("Invalid GRA dependency node");
+        if (event == Event::RECEIVE_START && dag.nodes[node].type != Type::COMM)
+            throw std::invalid_argument("Invalid GRA dependency event");
+        return 3 * node + static_cast<size_t>(event);
+    };
+    const auto forEachArc = [&](const auto& visit) {
+        for (size_t v = 0; v < count; ++v) {
+            visit(slot(v, Event::START), slot(v, Event::FINISH));
+            if (dag.nodes[v].type == Type::COMM) visit(slot(v, Event::RECEIVE_START), slot(v, Event::FINISH));
+            for (const auto u : dag.nodes[v].successors) visit(slot(v, Event::FINISH), slot(u, Event::START));
+        }
+        for (const auto& dep : dag.dependencies) {
+            if (dep.target == Event::FINISH)
+                throw std::invalid_argument("GRA dependency must target a start event");
+            visit(slot(dep.predecessor, dep.release), slot(dep.successor, dep.target));
+        }
+    };
+    std::vector<size_t> first(3 * count + 1), pending(3 * count);
+    forEachArc([&](size_t source, size_t target) { ++first[source + 1]; ++pending[target]; });
+    std::partial_sum(first.begin(), first.end(), first.begin());
+    std::vector<size_t> targets(first.back()), next(first.begin(), first.end() - 1);
+    forEachArc([&](size_t source, size_t target) { targets[next[source]++] = target; });
+
+    std::vector<size_t>& ready = next; // reused: every event becomes ready at most once
+    ready.clear();
+    size_t events = 0, done = 0;
+    for (size_t v = 0; v < count; ++v)
+        for (const auto event : {Event::START, Event::RECEIVE_START, Event::FINISH}) {
+            if (event == Event::RECEIVE_START && dag.nodes[v].type != Type::COMM) continue;
+            ++events;
+            if (!pending[slot(v, event)]) ready.push_back(slot(v, event));
+        }
+    while (!ready.empty()) {
+        const auto source = ready.back();
+        ready.pop_back();
+        ++done;
+        for (auto k = first[source]; k < first[source + 1]; ++k)
+            if (--pending[targets[k]] == 0) ready.push_back(targets[k]);
+    }
+    if (done != events) throw std::invalid_argument("GRA event graph contains a dependency cycle");
+}
+
 GraStaticGraph::GraStaticGraph(std::vector<Dag> dags, uint64_t bps) {
     if (!bps) throw std::invalid_argument("GRA reference bandwidth must be positive");
     for (auto& dag : dags) {

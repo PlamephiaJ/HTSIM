@@ -84,6 +84,9 @@ public:
     // ceil(bytes * 8 * 10^9 / bps) is exact, including fractional Byte/s.
     static std::shared_ptr<const GraStaticGraph> build(
         std::vector<Dag> dags, uint64_t reference_bandwidth_bps);
+    // The same rejection of cyclic event graphs and invalid dependency events as build(),
+    // without building or keeping any table.
+    static void checkAcyclic(const Dag& dag);
 
     const std::map<uint64_t, Dag>& dags() const { return _dags; }
     const DTable& dTable() const { return _d; }

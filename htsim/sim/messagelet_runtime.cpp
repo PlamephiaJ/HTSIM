@@ -214,7 +214,7 @@ void MessageletRuntime::reportTaskProgress(uint32_t rank, uint32_t task_offset, 
 }
 
 void MessageletRuntime::loadConfig(const std::string& filename) {
-    if (_static_graph_initialized) throw std::logic_error("GRA static graph is already initialized");
+    if (_goal_graph_checked) throw std::logic_error("GRA static graph is already initialized");
     if (!_flows.empty()) {
         throw std::logic_error("Messagelet config must be loaded before submitting flows");
     }
@@ -235,7 +235,7 @@ void MessageletRuntime::loadConfig(const std::string& filename) {
 }
 
 void MessageletRuntime::loadRoutingConfig(const std::string& filename) {
-    if (_static_graph_initialized) throw std::logic_error("GRA static graph is already initialized");
+    if (_goal_graph_checked) throw std::logic_error("GRA static graph is already initialized");
     if (!_flows.empty()) {
         throw std::logic_error("Routing config must be loaded before submitting flows");
     }
@@ -252,14 +252,14 @@ void MessageletRuntime::loadRoutingConfig(const std::string& filename) {
 }
 
 void MessageletRuntime::loadFlowMetadata(const std::string& filename) {
-    if (_static_graph_initialized) throw std::logic_error("GRA static graph is already initialized");
+    if (_goal_graph_checked) throw std::logic_error("GRA static graph is already initialized");
     if (!_flows.empty()) throw std::logic_error("Flow metadata must be loaded before submitting flows");
     _flow_metadata = FlowRoutingConfig::loadFromFile(filename, true);
     _flow_metadata_loaded = true;
 }
 
 void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
-    if (_static_graph_initialized || !_flows.empty())
+    if (_goal_graph_checked || !_flows.empty())
         throw std::logic_error("GRA static graph must be initialized once before submitting flows");
     auto* topology = _goal_runtime.getDragonflyTopology();
     if (!topology) throw std::logic_error("Dragonfly topology not set");
@@ -268,8 +268,14 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
     const auto& rank_dags = _flow_metadata.rank_dags;
     if (!rank_dags.empty() && (_config.runtime.dag_id || rank_dags.size() != parser.schedules.size()))
         throw std::invalid_argument("rank_dags requires one DAG ID per GOAL rank and no runtime.dag_id");
-    // Native switch routing reads neither the graph nor the progress reports; both are large.
-    if (transparent() && !traceGraProgress()) return;
+    if (transparent() && !traceGraProgress()) {
+        // Native switch routing reads neither the graph nor the progress reports, and both are large.
+        // Reject the same invalid workloads as every other mode, then drop everything again.
+        GraStaticGraph::checkAcyclic(
+            buildGraGoalGraph(parser, dagId(), _flow_metadata_loaded ? &_flow_metadata : nullptr).dag);
+        _goal_graph_checked = true;
+        return;
+    }
 
     FlowRoutingConfig identities = _routing_config_loaded ? _routing_config : _flow_metadata;
     if (_routing_config_loaded && _flow_metadata_loaded) {
@@ -313,7 +319,7 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
         }
     }
     _graph_identities = std::move(graph.identities);
-    _static_graph_initialized = true;
+    _goal_graph_checked = _static_graph_initialized = true;
 }
 
 void MessageletRuntime::validateRoutingComplete() const {

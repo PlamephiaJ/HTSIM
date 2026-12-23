@@ -118,7 +118,8 @@ private:
     FlowRoutingConfig _flow_metadata;
     bool _flow_metadata_loaded = false;
     FlowRoutingConfig _graph_identities;
-    bool _static_graph_initialized = false;
+    bool _goal_graph_checked = false;       // the workload is fixed: no further configuration or initialization
+    bool _static_graph_initialized = false; // stays false for native runs, which keep no graph
     std::unique_ptr<NetworkDecision> _network_decision;
     std::unordered_map<const UecSrc*, FlowState> _flows;
     uint64_t _decision_index = 0;

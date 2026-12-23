@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <unistd.h>
@@ -398,6 +399,92 @@ void checkGoalStarts() {
     assert(graph->dTable().at({0, 0}) == 1000); // RECV's 2000 ns branch is independent
     assert(graph->structureTable().at({0, 0}).empty());
 }
+
+// The light check must accept and reject exactly what the full builder does.
+void checkAcyclicMatchesBuild() {
+    std::mt19937 random(1);
+    size_t accepted = 0, rejected = 0;
+    for (int round = 0; round < 20000; ++round) {
+        const auto pick = [&](size_t n) { return random() % n; };
+        Dag dag{0, {}};
+        const size_t count = 1 + pick(6);
+        for (size_t v = 0; v < count; ++v)
+            dag.nodes.push_back({pick(2) ? Type::COMM : Type::COMP, v, pick(50), {}});
+        for (size_t k = pick(7); k-- > 0;) {
+            if (pick(4) == 0) {
+                dag.nodes[pick(count)].successors.push_back(pick(count));
+                continue;
+            }
+            // Rarely an invalid node, a RECEIVE_START of a COMP, or a FINISH target.
+            dag.dependencies.push_back({pick(count), pick(40) ? pick(count) : count, Event(pick(3)),
+                                        pick(20) ? Event(pick(2)) : Event::FINISH});
+        }
+        const auto accepts = [](auto fn) {
+            try { fn(); } catch (const std::invalid_argument&) { return false; }
+            return true;
+        };
+        const bool full = accepts([&] { GraStaticGraph::build({dag}, 200000000000ULL); });
+        assert(accepts([&] { GraStaticGraph::checkAcyclic(dag); }) == full);
+        ++(full ? accepted : rejected);
+    }
+    assert(accepted > 2000 && rejected > 2000);
+}
+
+struct TextFile {
+    std::string path;
+    explicit TextFile(const std::string& text) {
+        char name[] = "/tmp/htsim-gra-json-XXXXXX";
+        const int fd = mkstemp(name);
+        assert(fd >= 0);
+        close(fd);
+        path = name;
+        std::ofstream(path) << text;
+    }
+    ~TextFile() { unlink(path.c_str()); }
+};
+
+// Native switch routing keeps no graph, but rejects the same invalid workloads as the other modes.
+void checkNativeStartup() {
+    auto& events = EventList::getTheEventList();
+    DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+    topology.construct_topology(2, 4, 2);
+    const TextFile config(R"({"runtime":{"mode":"transparent"},"routing":{"network_decision":"none"}})");
+    const auto native = [&](const std::string& goal, const std::string& metadata = "") {
+        AtlahsDragonflyApi api;
+        api.setDragonflyTopology(&topology);
+        auto& runtime = api.getMessageletRuntime();
+        runtime.loadConfig(config.path);
+        assert(runtime.transparent());
+        if (!metadata.empty()) runtime.loadFlowMetadata(TextFile(metadata).path);
+        Parser parser(goal, false);
+        api.initializeGoalGraph(parser);
+        // Accepted: nothing is kept, and the workload cannot be replaced or reconfigured any more.
+        rejects<std::logic_error>([&] { topology.groupRoutingAgent(0).staticGraph(); });
+        rejects<std::logic_error>([&] { api.initializeGoalGraph(parser); });
+        rejects<std::logic_error>([&] { runtime.loadConfig(config.path); });
+    };
+    const GoalTask send{OPTYPE_SEND, 1, 1, 2500}, recv{OPTYPE_RECV, 0, 1, 2500}, calc{OPTYPE_CALC, 0, 0, 10};
+    const GoalFile valid({{send}, {calc, recv}});
+    const auto metadata = [](uint32_t recv_task) {
+        return R"({"schema_version":1,"workload":{"dag_id":0,"p2p_flows":1},"flows":{"5":{"flow_id":5,"src":0,"dst":1,)"
+               R"("bytes":2500,"tag":1,"send_task":{"rank":0,"task_id":0},"recv_task":{"rank":1,"task_id":)" +
+            std::to_string(recv_task) + "}}}}";
+    };
+    native(valid.path);
+    native(valid.path, metadata(1));
+    // The metadata names a task that is not the matching RECV, or does not exist.
+    rejects<std::invalid_argument>([&] { native(valid.path, metadata(0)); });
+    rejects<std::invalid_argument>([&] { native(valid.path, metadata(9)); });
+    // Without metadata, two SEND/RECV pairs with the same endpoints and tag are ambiguous.
+    const GoalFile ambiguous({{send, send}, {recv, recv}});
+    rejects<std::invalid_argument>([&] { native(ambiguous.path); });
+    const GoalFile unmatched({{calc}, {recv}});
+    rejects<std::invalid_argument>([&] { native(unmatched.path); });
+    // Each rank sends only after it has received: a deadlock across ranks.
+    const GoalFile deadlock({{{OPTYPE_SEND, 1, 1, 2500}, {OPTYPE_RECV, 1, 2, 2500, {0}}},
+                             {{OPTYPE_SEND, 0, 2, 2500}, {OPTYPE_RECV, 0, 1, 2500, {0}}}});
+    rejects<std::invalid_argument>([&] { native(deadlock.path); });
+}
 } // namespace
 
 int main() {
@@ -407,5 +494,7 @@ int main() {
     checkGoalDagPartition();
     checkStartTables();
     checkGoalStarts();
+    checkAcyclicMatchesBuild();
+    checkNativeStartup();
     std::cout << "GRA static graph tests passed\n";
 }
