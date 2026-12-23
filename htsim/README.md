@@ -529,6 +529,12 @@ ENTRY_SWITCH requires this mapping and validates endpoints, tags, and sizes.
 `runtime.dag_id` defaults to zero. Static `-routing_config` labels and transparent
 runtime mode cannot be combined with ENTRY_SWITCH.
 
+Ready-made configurations of the main scheme are `sim/datacenter/messagelet_configs/main_scheme_flow.json`
+and `main_scheme_packet.json`. They differ only in granularity and enable commitment-aware UGAL
+(`commitment_alpha` 0.125, `valiant_candidates` 3), rerouted retransmissions, and priority dequeue
+with `global_slack_online`; Soft Claim and all logging are off. They set no `runtime.dag_id`, so they
+also work with `rank_dags` metadata. For the FIFO baseline, set `scheduling.priority_dequeue` to `false`.
+
 The host splits the flow and attaches the same key
 `(dag_id, flow_id, messagelet_idx)` and metadata `(mlet_size, total_mlet)` to every
 data packet in a messagelet, including retransmissions. Indices start at zero.
@@ -603,7 +609,7 @@ entry switch, instead of sending it back along the path on which it was trimmed.
 still counted as committed to its original corridor, that commitment is released. The new corridor
 gets none: it sees the copy only once it is queued there. The service priority does not change.
 The option needs `ENTRY_SWITCH` with a network decision and no Soft Claim, and works with FIFO and priority queues.
-It is part of the main scheme since Exp10.4, but off by default so that earlier configurations
+It is part of the main scheme since Exp10.3, but off by default so that earlier configurations
 keep their behaviour.
 
 ### Diagnosing trims and retransmissions

@@ -43,7 +43,7 @@ struct MessageletConfig {
             std::optional<double> beta;
         } soft_claim;
         // Route every retransmitted copy with a fresh decision at the entry switch instead of
-        // reusing its messagelet's path. Part of the main scheme since Exp10.4; off by default
+        // reusing its messagelet's path. Part of the main scheme since Exp10.3; off by default
         // so that earlier configurations keep their behaviour.
         bool reroute_retransmissions = false;
         double softClaimBeta() const { return soft_claim.beta.value_or(commitment_alpha); }
