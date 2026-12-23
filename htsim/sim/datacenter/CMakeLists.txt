@@ -67,10 +67,9 @@ foreach(EXECUTABLE ${ALL_EXECUTABLES})
     # Link each executable with the 'htsim' library defined in the parent directory.
     target_link_libraries(${EXECUTABLE} PRIVATE htsim_dc)
     target_link_libraries(${EXECUTABLE} PRIVATE htsim)
+    # htsim and htsim_dc use each other (AtlahsDragonflyApi, the messagelet runtime).
+    # Rescan both static archives to resolve this cycle.
+    target_link_libraries(${EXECUTABLE} PRIVATE htsim_dc htsim)
     # Add a post-build command to explicitly remove and recreate the symlink for all previous executables.
     add_symlink_target(${EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
-
-# AtlahsDragonflyApi inherits the FatTree-capable base API from htsim. Rescan
-# both static archives to resolve the resulting htsim/htsim_dc dependency cycle.
-target_link_libraries(htsim_uec_df PRIVATE htsim_dc htsim)

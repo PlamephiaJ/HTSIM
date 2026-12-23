@@ -215,12 +215,23 @@ GraStaticGraph::GraStaticGraph(std::vector<Dag> dags, uint64_t bps) {
         // Costs live on lifecycle edges. START dependencies bypass the source
         // duration, so concurrent branches take max rather than summing work.
         using Frontier = std::map<Branch, uint64_t>;
+        // Only the frontiers of COMM completions are kept, and they depend only on
+        // the events reached before a Join. Skipping all others matters: along a
+        // chain that feeds many Joins, every event would copy all branches below it.
+        std::vector<char> below_comm(edges.size());
+        for (size_t v = 0; v < count; ++v)
+            if (dag.nodes[v].type == Type::COMM) below_comm[events[v].finish] = 1;
+        for (const auto v : order)
+            if (below_comm[v])
+                for (const auto& edge : edges[v])
+                    if (!edge.join_entry) below_comm[edge.target] = 1;
         std::vector<Frontier> frontier(edges.size());
         std::vector<uint64_t> downstream(edges.size());
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             const size_t v = *it;
             for (const auto& edge : edges[v]) {
                 downstream[v] = std::max(downstream[v], checkedAdd(edge.cost, downstream[edge.target]));
+                if (!below_comm[v]) continue;
                 if (edge.join_entry) {
                     frontier[v].emplace(*edge.join_entry, 0);
                 } else {
