@@ -795,6 +795,11 @@ private:
         const auto& observations = _predictor->observationLog();
         for (; _observed < observations.size(); ++_observed)
             for (const auto flow : _predictor->windowFlows(observations[_observed])) mark(_flow_comm[flow]);
+        const auto& fallbacks = _predictor->fallbackLog();
+        const std::set<size_t> changed(fallbacks.begin() + _fallbacks_seen, fallbacks.end());
+        for (const auto size_class : changed)
+            _predictor->forEachUnsampled(size_class, [&](size_t flow) { mark(_flow_comm[flow]); });
+        _fallbacks_seen = fallbacks.size();
         if (_predictor->latestVisibleNs() > now_ns)
             throw std::logic_error("Incremental global_slack_online cannot query before a recorded completion");
 
@@ -853,7 +858,7 @@ private:
     mutable std::vector<Index> _marked;
     mutable DirtySet _forward, _backward;
     mutable std::map<uint64_t, size_t> _cursors; // progress view serial -> applied log length
-    mutable size_t _confirmed = 0, _observed = 0;
+    mutable size_t _confirmed = 0, _observed = 0, _fallbacks_seen = 0;
     mutable uint64_t _now = 0;
 };
 }

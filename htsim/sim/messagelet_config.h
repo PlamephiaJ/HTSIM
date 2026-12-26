@@ -65,6 +65,8 @@ struct MessageletConfig {
         // rtx_diagnosis: file prefix of the aggregated trim/retransmission diagnosis (rtx_diagnosis.h),
         // with its time window and the "every n-th GOAL flow" sample of the full event log.
         std::string rtx_diagnosis;
+        // nic_wait: one row per completed flow, how often and how long it queued for its sender NIC.
+        std::string nic_wait;
         uint32_t rtx_diagnosis_window_us = 100;
         uint32_t rtx_diagnosis_sample = 2000;
     } logging;
@@ -72,11 +74,28 @@ struct MessageletConfig {
     struct SchedulingSettings {
         bool priority_dequeue = false;
         // Interventions for diagnosis. "random" gives each flow a fixed pseudo-random score that
-        // ignores the DAG; "strategy" uses routing.soft_claim.priority.
+        // ignores the DAG, "flow_start" serves the flow that started first, "file" reads the score of
+        // every flow from priority_file, one "<flow ID> <score>" per line, a higher score first (one DAG
+        // only); "strategy" uses routing.soft_claim.priority.
         std::string priority_source = "strategy";
+        std::string priority_file;
+        // What a unit's score freezes. "slack": its relative slack at the decision, which does not
+        // shrink while its packets wait. "remaining_path": the predicted longest path from the decision
+        // through this unit to the end of the DAG. At any one moment the units of a DAG differ in slack
+        // only by this length, so the frozen values stay comparable however long packets have waited,
+        // but only while the predictions do not move. "latest_finish": the latest time at which the unit
+        // can finish without delaying the predicted end of the DAG. A shift common to all predictions
+        // cancels, and the unit's own predicted FCT, which is mostly past queueing, does not enter.
+        // Both keys support a single DAG.
+        std::string priority_key = "slack";
+        bool slackKey() const { return priority_key == "slack"; }
         // Congestion control sees the delay the packet would have had with FIFO queues.
         bool fifo_delay_feedback = false;
-        bool randomPriority() const { return priority_source == "random"; }
+        bool strategyPriority() const { return priority_source == "strategy"; }
+        // Which waiting flow a sender NIC serves next. "round_robin": one packet per flow in turn.
+        // "oldest_flow": the flow that started first among those allowed to send. A packet in
+        // transmission is not interrupted; control packets keep their share.
+        std::string nic_order = "round_robin";
     } scheduling;
 
     struct EstimationSettings {
@@ -86,6 +105,10 @@ struct MessageletConfig {
         // only their original implementation and ignore this setting.
         std::string implementation = "incremental";
         bool incremental() const { return implementation == "incremental"; }
+        // Predicted FCT of a flow whose position in its collective has not completed before. "nominal": payload
+        // over link rate, without queueing. "size_class": the recent FCTs of flows of the same size.
+        std::string cold_start = "nominal";
+        bool sizeClass() const { return cold_start == "size_class"; }
     } estimation;
 
     static MessageletConfig loadFromFile(const std::string& filename);

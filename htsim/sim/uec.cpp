@@ -258,6 +258,8 @@ alpha = 4.0* scaling_factor_a*scaling_factor_b/base_rtt gamma_g = 0.8
 //  UEC NIC
 ////////////////////////////////////////////////////////////////
 
+bool UecNIC::_oldest_flow_first = false;
+
 UecNIC::UecNIC(id_t src_num, EventList& eventList, linkspeed_bps linkspeed, uint32_t ports)
     : EventSource(eventList, "uecNIC"), NIC(src_num)  {
     _nodename = "uecNIC" + to_string(src_num);
@@ -292,7 +294,15 @@ const Route* UecNIC::requestSending(UecSrc& src) {
             eventlist().sourceIsPending(*this, _send_end_time);
         }
         */
-        _active_srcs.push_back(&src);
+        src.nic_wait.asked = EventList::now();
+        src.nic_wait.queue += _active_srcs.size();
+        auto place = _active_srcs.end();
+        if (_oldest_flow_first) {
+            // Flows that started together keep the order in which they asked.
+            place = _active_srcs.begin();
+            while (place != _active_srcs.end() && (*place)->flowStartTime() <= src.flowStartTime()) ++place;
+        }
+        _active_srcs.insert(place, &src);
         return NULL;
     }
     assert(/*_active_srcs.empty() &&*/ _control.empty());
@@ -334,6 +344,8 @@ void UecNIC::startSending(UecSrc& src, mem_b pkt_size, const Route* rt) {
         UecSrc* queued_src = _active_srcs.front();
         _active_srcs.pop_front();
         assert(queued_src == &src);
+        src.nic_wait.total += eventlist().now() - src.nic_wait.asked;
+        ++src.nic_wait.sends;
     }
 
     simtime_picosec endtime = eventlist().now() + (pkt_size * 8 * timeFromSec(1.0)) / _linkspeed;
@@ -356,6 +368,7 @@ void UecNIC::cantSend(UecSrc& src) {
 
         UecSrc* queued_src = _active_srcs.front();
         _active_srcs.pop_front();
+        ++src.nic_wait.refused;
 
         assert(queued_src == &src);
         assert(_busy_ports < _no_of_ports);
@@ -877,10 +890,10 @@ void UecSrc::logFlowCompletionMetric() {
 }
 
 namespace {
-struct RetransmissionLog {
+struct FlowLog {
     std::FILE* file = nullptr;
-    ~RetransmissionLog() { if (file) std::fclose(file); }
-} retransmission_log;
+    ~FlowLog() { if (file) std::fclose(file); }
+} retransmission_log, nic_wait_log;
 }
 
 void UecSrc::enableRetransmissionLog(const std::string& path) {
@@ -891,7 +904,17 @@ void UecSrc::enableRetransmissionLog(const std::string& path) {
         "new_pkts,rtx_pkts,rtx_nack,rtx_rto,rtx_sleek,rto_fires,nacks_received,sink_duplicates,sink_trimmed\n");
 }
 
+void UecSrc::enableNicWaitLog(const std::string& path) {
+    if (nic_wait_log.file) throw std::logic_error("NIC wait log is already open");
+    nic_wait_log.file = std::fopen(path.c_str(), "w");
+    if (!nic_wait_log.file) throw std::runtime_error("Cannot open NIC wait log " + path);
+    std::fprintf(nic_wait_log.file, "transport_flow_id,queued_sends,wait_ps,queue_sum,refused\n");
+}
+
 void UecSrc::logRetransmissions() {
+    if (nic_wait_log.file)
+        std::fprintf(nic_wait_log.file, "%llu,%u,%llu,%llu,%u\n", (unsigned long long)_flow.flow_id(), nic_wait.sends,
+            (unsigned long long)nic_wait.total, (unsigned long long)nic_wait.queue, nic_wait.refused);
     if (!retransmission_log.file) return;
     const uint64_t duplicates = _sink ? _sink->stats().duplicates : 0;
     const uint64_t trimmed = _sink ? _sink->stats().trimmed : 0;

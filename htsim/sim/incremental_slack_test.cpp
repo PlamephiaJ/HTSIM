@@ -80,12 +80,19 @@ void compare(const RoutingPriorityStrategy::Estimates& full, const RoutingPriori
     }
 }
 
-void runTrial(uint64_t seed) {
+void runTrial(uint64_t seed, bool size_class_fallback) {
     std::mt19937_64 rng(seed);
-    const auto graph = G::build({randomDag(rng, 0, 10 + rng() % 30), randomDag(rng, 1, 10 + rng() % 30)}, bps);
+    std::vector<G::Dag> dags{randomDag(rng, 0, 10 + rng() % 30), randomDag(rng, 1, 10 + rng() % 30)};
+    if (size_class_fallback) // few distinct sizes and many positions: most predictions start without a sample
+        for (auto& dag : dags)
+            for (auto& node : dag.nodes) {
+                node.work = 10 + 10 * (node.work % 3);
+                if (node.type == Type::COMM) node.comm_position = node.flow_id / 2;
+            }
+    const auto graph = G::build(std::move(dags), bps);
     auto versions = std::make_shared<GraExecutionProgress::ConfirmationVersions>(graph->componentCount());
     GraExecutionProgress first(graph, versions), second(graph, versions);
-    auto predictor = std::make_shared<OnlineFctPredictor>(*graph);
+    auto predictor = std::make_shared<OnlineFctPredictor>(*graph, size_class_fallback);
     const auto full = makeRoutingPriorityStrategy("global_slack_online", *graph, predictor);
     const auto incremental = makeRoutingPriorityStrategy("global_slack_online", *graph, predictor, true);
 
@@ -194,7 +201,8 @@ void checkFactoryAndEmptyPending() {
 
 int main() {
     checkFactoryAndEmptyPending();
-    for (uint64_t seed = 1; seed <= 300; ++seed) runTrial(seed);
+    for (uint64_t seed = 1; seed <= 300; ++seed)
+        for (const bool size_class_fallback : {false, true}) runTrial(seed, size_class_fallback);
     std::cout << "incremental_slack_test passed" << std::endl;
     return 0;
 }

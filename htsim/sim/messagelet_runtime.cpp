@@ -297,14 +297,18 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
     }
     auto graph = buildGraGoalGraph(parser, dagId(),
         (_routing_config_loaded || _flow_metadata_loaded) ? &identities : nullptr);
+    if (!rank_dags.empty() && (!_config.scheduling.slackKey() || !_config.scheduling.priority_file.empty()))
+        throw std::invalid_argument("priority_key '" + _config.scheduling.priority_key + "' and priority_file '" +
+                                    _config.scheduling.priority_file + "' do not support several DAGs");
     const bool share_progress = !_config.routing.soft_claim.enabled;
     if (rank_dags.empty()) topology->initializeGraStaticGraphs({std::move(graph.dag)}, share_progress);
     else topology->initializeGraStaticGraphs(partitionGraGoalDag(std::move(graph.dag), rank_dags), share_progress);
     if (_config.scheduling.priority_dequeue) topology->enablePriorityDequeue();
     if (_config.routing.soft_claim.enabled ||
-        (_config.scheduling.priority_dequeue && !_config.scheduling.randomPriority())) {
+        (_config.scheduling.priority_dequeue && _config.scheduling.strategyPriority())) {
         if (_config.routing.soft_claim.priority == "global_slack_online")
-            _fct_predictor = std::make_shared<OnlineFctPredictor>(topology->groupRoutingAgent(0).staticGraph());
+            _fct_predictor = std::make_shared<OnlineFctPredictor>(topology->groupRoutingAgent(0).staticGraph(),
+                                                                  _config.estimation.sizeClass());
         const std::shared_ptr<const RoutingPriorityStrategy> priority = makeRoutingPriorityStrategy(
             _config.routing.soft_claim.priority, topology->groupRoutingAgent(0).staticGraph(), _fct_predictor,
             _config.estimation.incremental() && _config.routing.soft_claim.priority == "global_slack_online");
@@ -315,7 +319,9 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
                                     _config.routing.commitment_alpha);
             gra.setTrace(_config.logging.trace_decisions);
             gra.setEventTrace(_config.logging.graEvents());
-            gra.setPriorityStrategy(priority);
+            using Key = GroupRoutingAgent::PriorityKey;
+            gra.setPriorityStrategy(priority, _config.scheduling.slackKey() ? Key::SLACK :
+                _config.scheduling.priority_key == "remaining_path" ? Key::REMAINING_PATH : Key::LATEST_FINISH);
         }
     }
     _graph_identities = std::move(graph.identities);
@@ -443,7 +449,7 @@ const MessageletInfo& MessageletRuntime::messageletInfo(const UecSrc& source, ui
     const uint64_t total = packet_count / packets_per_mlet + (packet_count % packets_per_mlet != 0);
     const uint64_t payload = std::min(state.flow_size - state.original_payload_sent, packets_per_mlet * mss);
     return state.messagelets.emplace(index, MessageletInfo{
-        {state.dag_id, state.flow_id, index}, {payload, total}}).first->second;
+        {state.dag_id, state.flow_id, index}, {payload, total}, source.flowStartTime()}).first->second;
 }
 
 void MessageletRuntime::bindPacket(const UecSrc& source, uint64_t index, uint64_t seqno, uint64_t bytes) {

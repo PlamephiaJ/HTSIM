@@ -120,8 +120,10 @@ void GroupRoutingAgent::setDemandPolicy(std::unique_ptr<RoutingDemandPolicy> pol
     _priority_estimates.clear();
 }
 
-void GroupRoutingAgent::setPriorityStrategy(std::shared_ptr<const RoutingPriorityStrategy> strategy) {
+void GroupRoutingAgent::setPriorityStrategy(std::shared_ptr<const RoutingPriorityStrategy> strategy,
+                                            PriorityKey key) {
     _priority_strategy = std::move(strategy);
+    _priority_key = key;
     if (_demand_policy) refreshDemand("priority_strategy");
 }
 
@@ -146,6 +148,12 @@ std::optional<long double> GroupRoutingAgent::servicePriority(Messagelet message
         std::fflush(priority_history);
     }
     if (estimate.scope == "completed") return std::nullopt;
+    // slack = end - now - path, and end - now is the same for every unit of the DAG waiting now.
+    if (_priority_key == PriorityKey::REMAINING_PATH)
+        return *estimate.estimated_workload_end_ns - *estimate.global_slack_ns - static_cast<long double>(now_ns);
+    // finish + slack = end - tail: the earliest deadline wins.
+    if (_priority_key == PriorityKey::LATEST_FINISH)
+        return -(*estimate.estimated_finish_time_ns + *estimate.global_slack_ns);
     // Dynamic ordinal ranks only compare members of one READY snapshot.
     // Negated relative slack orders frozen scores across groups and commits.
     if (estimate.relative_slack) return -*estimate.relative_slack;

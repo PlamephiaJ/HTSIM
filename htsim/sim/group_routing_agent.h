@@ -55,7 +55,10 @@ public:
     // Optional pre-routing strategy. Disabled GRAs allocate no demand state.
     // Install before READY reports. A replacement policy owns its own state.
     void setDemandPolicy(std::unique_ptr<RoutingDemandPolicy> policy, double alpha = 1.0);
-    void setPriorityStrategy(std::shared_ptr<const RoutingPriorityStrategy> strategy);
+    // What servicePriority() returns, see MessageletConfig scheduling.priority_key.
+    enum class PriorityKey { SLACK, REMAINING_PATH, LATEST_FINISH };
+    void setPriorityStrategy(std::shared_ptr<const RoutingPriorityStrategy> strategy,
+                             PriorityKey key = PriorityKey::SLACK);
     std::optional<long double> servicePriority(Messagelet messagelet, uint32_t from, uint32_t to,
                                                uint64_t payload_bytes, uint64_t now_ns) const;
     const RoutingDemandPolicy* demandPolicy() const { return _demand_policy.get(); }
@@ -100,6 +103,7 @@ private:
     double _demand_alpha = 1.0;
     uint64_t _demand_snapshot_id = 0; // trace-only, independent of Q/R version
     std::shared_ptr<const RoutingPriorityStrategy> _priority_strategy;
+    PriorityKey _priority_key = PriorityKey::SLACK;
     RoutingPriorityStrategy::Estimates _priority_estimates;
     void tracePreferences(const char* reason, std::optional<Messagelet> trigger,
                           const std::map<Messagelet, std::optional<Corridor>>& preferences);

@@ -333,6 +333,33 @@ void checkComponentCacheAcrossTimeAndProgressViews() {
     assert(online->evaluate(local, 39, requests).at({0, 10, 0}).nominal_fallback == true);
 }
 
+void checkSizeClassFallback() {
+    // Four positions of 1000 bytes, one of 50 bytes, and another DAG with the same sizes.
+    G::Dag dag{0, {}};
+    for (uint64_t id = 0; id < 4; ++id) dag.nodes.push_back({Type::COMM, id, 1000, {}, 3, id});
+    dag.nodes.push_back({Type::COMM, 4, 50, {}, 3, 4});
+    auto graph = G::build({dag, {7, {{Type::COMM, 0, 1000, {}, 3, 0}}}}, bps);
+    OnlineFctPredictor nominal(*graph), sized(*graph, true);
+    const auto fct = [](const OnlineFctPredictor& p, G::FlowKey flow, uint64_t now) {
+        return p.predict(flow, now, Horizon::LongTerm).fct_ns;
+    };
+    assert(fct(sized, {0, 1}, 0) == 1000 && sized.fallbackLog().empty());
+    for (auto* p : {&nominal, &sized}) assert(p->observeCompletion({0, 0}, 0, 30000000, 30000000));
+    // Only unsampled flows of the same size and DAG follow; a sampled flow keeps its own history.
+    assert(fct(nominal, {0, 1}, 30000) == 1000 && fct(sized, {0, 1}, 30000) == 30000);
+    assert(sized.predict({0, 1}, 30000).nominal_fallback); // still not a position sample
+    assert(fct(sized, {0, 4}, 30000) == 50 && fct(sized, {7, 0}, 30000) == 1000);
+    size_t unsampled = 0;
+    sized.forEachUnsampled(sized.fallbackLog().back(), [&](size_t) { ++unsampled; });
+    assert(sized.fallbackLog().size() == 1 && unsampled == 3 && nominal.fallbackLog().empty());
+    // A mean within 25 % leaves the fallback alone, a larger change moves it.
+    assert(sized.observeCompletion({0, 1}, 30000000, 70000000, 70000000)); // mean 35 us
+    assert(fct(sized, {0, 2}, 70000) == 30000 && sized.fallbackLog().size() == 1);
+    assert(sized.observeCompletion({0, 2}, 70000000, 150000000, 150000000)); // mean 50 us
+    assert(fct(sized, {0, 3}, 150000) == 50000 && sized.fallbackLog().size() == 2);
+    assert(fct(sized, {0, 1}, 150000) == 40000);
+}
+
 void checkMissingMetadata() {
     const auto graph = G::build({{0, {{Type::COMM, 1, 10, {}}}}}, bps);
     invalid([&] { makeRoutingPriorityStrategy("global_slack_online", *graph); });
@@ -348,6 +375,7 @@ int main() {
     checkReceiveGateAndStartDependencies();
     checkStartedAndFuturePredictionHorizons();
     checkComponentCacheAcrossTimeAndProgressViews();
+    checkSizeClassFallback();
     checkMissingMetadata();
     std::cout << "online FCT predictor tests passed\n";
 }

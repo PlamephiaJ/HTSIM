@@ -361,6 +361,11 @@ int main(int argc, char** argv) {
             CompositeQueue::enableServiceAudit(config.logging.queue_service);
         if (!config.logging.retransmissions.empty())
             UecSrc::enableRetransmissionLog(config.logging.retransmissions);
+        if (!config.logging.nic_wait.empty())
+            UecSrc::enableNicWaitLog(config.logging.nic_wait);
+        if (!config.scheduling.priority_file.empty())
+            DragonflySwitch::loadFlowScores(config.scheduling.priority_file);
+        UecNIC::_oldest_flow_first = config.scheduling.nic_order == "oldest_flow";
         if (!config.logging.rtx_diagnosis.empty())
             RtxDiagnosis::enable(config.logging.rtx_diagnosis, config.logging.rtx_diagnosis_window_us,
                                  config.logging.rtx_diagnosis_sample);

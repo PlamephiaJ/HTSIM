@@ -4,7 +4,8 @@
 #include <stdexcept>
 #include <string>
 
-OnlineFctPredictor::OnlineFctPredictor(const GraStaticGraph& graph) : _graph(graph), _components(graph.componentCount()) {
+OnlineFctPredictor::OnlineFctPredictor(const GraStaticGraph& graph, bool size_class_fallback)
+    : _graph(graph), _components(graph.componentCount()) {
     std::map<WindowKey, size_t> windows;
     for (const auto& arc : graph.eventArcs()) {
         if (arc.source.node_index != arc.target.node_index ||
@@ -31,6 +32,35 @@ OnlineFctPredictor::OnlineFctPredictor(const GraStaticGraph& graph) : _graph(gra
         components.erase(std::unique(components.begin(), components.end()), components.end());
     }
     _completed.resize(_flow_info.size());
+    if (!size_class_fallback) return;
+    std::map<std::pair<uint64_t, uint64_t>, size_t> classes; // DAG, nominal duration
+    for (size_t index = 0; index < _flow_info.size(); ++index) {
+        auto& info = _flow_info[index];
+        const auto dag = std::get<0>(_history[info.window].key);
+        const auto [found, inserted] = classes.emplace(std::make_pair(dag, info.nominal_ns), _classes.size());
+        if (inserted) _classes.emplace_back();
+        info.size_class = found->second;
+        _classes[info.size_class].flows.push_back(index);
+    }
+}
+
+void OnlineFctPredictor::observeClass(size_t size_class, const Sample& sample) {
+    auto& c = _classes[size_class];
+    c.recent.push_back(sample.fct_ns);
+    c.sum_ns += sample.fct_ns;
+    if (c.recent.size() > class_window) {
+        c.sum_ns -= c.recent.front();
+        c.recent.pop_front();
+    }
+    const auto mean = c.sum_ns / c.recent.size();
+    if (c.fallback_ns && mean <= *c.fallback_ns * class_step && mean >= *c.fallback_ns / class_step) return;
+    c.fallback_ns = mean;
+    _fallback_changes.push_back(size_class);
+    // Unsampled flows of any component may read this value.
+    for (auto& state : _components) {
+        ++state.revision;
+        state.latest_visible_ns = std::max(state.latest_visible_ns, sample.visible_ns);
+    }
 }
 
 bool OnlineFctPredictor::observeCompletion(Flow flow, uint64_t start_ps, uint64_t end_ps, uint64_t now_ps) {
@@ -49,6 +79,7 @@ bool OnlineFctPredictor::observeCompletion(Flow flow, uint64_t start_ps, uint64_
     history.latest_visible_ns = std::max(history.latest_visible_ns, sample.visible_ns);
     _latest_visible_ns = std::max(_latest_visible_ns, sample.visible_ns);
     _observations.push_back(index);
+    if (!_classes.empty()) observeClass(_flow_info[index].size_class, sample);
     for (const auto component : history.components) {
         auto& state = _components[component];
         ++state.revision;
@@ -81,6 +112,7 @@ OnlineFctPredictor::Prediction OnlineFctPredictor::predictIndexed(size_t index, 
     const auto& completed = _completed[index];
     if (completed && completed->visible_ns <= now_ns)
         return {collective_id, comm_position, completed->fct_ns, samples.count, false, horizon};
-    const long double fct_ns = samples.count ? samples.sum_ns / samples.count : info.nominal_ns;
+    const long double fct_ns = samples.count ? samples.sum_ns / samples.count :
+        !_classes.empty() && _classes[info.size_class].fallback_ns ? *_classes[info.size_class].fallback_ns : info.nominal_ns;
     return {collective_id, comm_position, fct_ns, samples.count, samples.count == 0, horizon};
 }

@@ -3,6 +3,7 @@
 #endif
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 
 #include "network_decision.h"
+#include "online_fct_predictor.h"
 #include "compositequeue.h"
 #include "atlahs_dragonfly_api.h"
 #include "logsim-interface.h"
@@ -545,6 +547,82 @@ void checkJoinSlackServicePriority() {
     assert(ordinary_score && *ordinary_score < 0.0L);
 }
 
+// Flow 10 has the longer path to the end of the DAG, flow 20 is decided 50 us later. The frozen slack of
+// flow 10 ignores those 50 us, so flow 20 overtakes it; the remaining path and the latest finish keep the order
+// that both flows' slacks have at any one moment. Flow 30 shares the position of flow 20: its long FCT raises the
+// remaining path of flow 20, but not its latest finish.
+void checkFrozenKeys() {
+    auto& events = EventList::getTheEventList();
+    DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+    topology.construct_topology(2, 1, 1);
+    using G = GraStaticGraph;
+    G::Dag dag{0, {
+        {G::Type::COMM, 10, 4096, {2}, 0, 0}, {G::Type::COMM, 20, 4096, {3}, 0, 1},
+        {G::Type::COMP, 0, 100000, {}}, {G::Type::COMP, 0, 90000, {}}, {G::Type::COMP, 0, 200000, {}},
+        {G::Type::COMM, 30, 4096, {}, 0, 1}}};
+    dag.tasks.emplace(G::TaskKey{4, 0}, G::TaskBinding{4, G::Event::START});
+    topology.initializeGraStaticGraphs({dag});
+    auto& gra = topology.groupRoutingAgent(0);
+    gra.receiveProgress({0, 4, 0, GraTaskEvent::START, 1, 0}); // the DAG ends at 200 us
+    const MessageletKey longer{0, 10, 0}, shorter{0, 20, 0};
+    using Key = GroupRoutingAgent::PriorityKey;
+    const auto score = [&](MessageletKey key, uint64_t now) { return *gra.servicePriority(key, 0, 2, 4096, now); };
+    for (const std::string strategy : {"global_slack", "global_slack_online"})
+        for (const bool incremental : {false, true}) {
+            if (incremental && strategy == "global_slack") continue;
+            const auto predictor = std::make_shared<OnlineFctPredictor>(gra.staticGraph());
+            const std::shared_ptr<const RoutingPriorityStrategy> estimator =
+                makeRoutingPriorityStrategy(strategy, gra.staticGraph(), predictor, incremental);
+            gra.setPriorityStrategy(estimator);
+            assert(score(longer, 0) > score(shorter, 0));
+            assert(score(longer, 0) < score(shorter, 50000));
+            gra.setPriorityStrategy(std::shared_ptr<const RoutingPriorityStrategy>(
+                makeRoutingPriorityStrategy(strategy, gra.staticGraph(), predictor, incremental)), Key::REMAINING_PATH);
+            const auto first = score(longer, 0);
+            assert(first > score(shorter, 0) && first > score(shorter, 50000));
+            assert(std::fabs(first - score(longer, 50000)) < 1e-6L && first > 100000 && first < 110000);
+            const auto fresh = [&] {
+                return std::shared_ptr<const RoutingPriorityStrategy>(
+                    makeRoutingPriorityStrategy(strategy, gra.staticGraph(), predictor, incremental));
+            };
+            gra.setPriorityStrategy(fresh(), Key::LATEST_FINISH);
+            for (const uint64_t now : {0, 50000}) {
+                assert(std::fabs(score(longer, now) + 100000) < 1e-6L);
+                assert(std::fabs(score(shorter, now) + 110000) < 1e-6L);
+            }
+            if (strategy == "global_slack") continue;
+            predictor->observeCompletion({0, 30}, 0, 40000000, 40000000);
+            gra.setPriorityStrategy(fresh(), Key::REMAINING_PATH);
+            assert(score(longer, 40000) < score(shorter, 40000));
+            gra.setPriorityStrategy(fresh(), Key::LATEST_FINISH);
+            assert(std::fabs(score(longer, 40000) + 100000) < 1e-6L);
+            assert(std::fabs(score(shorter, 40000) + 110000) < 1e-6L);
+        }
+    MessageletConfig config;
+    config.runtime.routing_mode = MessageletConfig::RoutingMode::ENTRY_SWITCH;
+    const auto rejected = [](MessageletConfig c) {
+        try { c.validate(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    for (const std::string key : {"latest_finish", "remaining_path"}) {
+        config.scheduling.priority_key = key;
+        assert(rejected(config)); // without priority dequeue
+    }
+    config.scheduling.priority_dequeue = true;
+    config.routing.soft_claim.priority = "global_slack_online";
+    assert(!rejected(config));
+    config.scheduling.priority_source = "random";
+    assert(rejected(config));
+    config.scheduling.priority_source = "strategy";
+    config.scheduling.priority_key = "x";
+    assert(rejected(config));
+    config.scheduling.priority_key = "slack";
+    config.estimation.cold_start = "size_class";
+    assert(!rejected(config));
+    config.routing.soft_claim.priority = "global_slack";
+    assert(rejected(config));
+}
+
 void checkEntryCommitBeforeAdmission() {
     auto& events = EventList::getTheEventList();
     events.setEndtime(1);
@@ -734,6 +812,65 @@ void checkRandomPriorityAndReroute() {
 }
 
 // A copy trimmed while waiting must count in the cell of its own arrival, not in a later one.
+// Diagnostic scores: the flow that started first, or the score that a file gives to every flow.
+void checkFlowStartAndFilePriority() {
+    auto& events = EventList::getTheEventList();
+    DragonflySwitch::set_config(DragonflySwitch::ENTRY_SWITCH, false, 64);
+    const std::string path = "flow_scores_test.txt";
+    const auto write = [&](const std::string& text) { std::ofstream(path) << text; };
+    write("7 1.5\n8 -3e9\n");
+    PacketFlow flow(nullptr), other(nullptr), third(nullptr);
+    Route empty;
+    for (const std::string source : {"flow_start", "file"}) {
+        MessageletConfig config;
+        config.runtime.routing_mode = MessageletConfig::RoutingMode::ENTRY_SWITCH;
+        config.scheduling.priority_dequeue = true;
+        config.scheduling.priority_source = source;
+        if (source == "file") config.scheduling.priority_file = path;
+        config.validate();
+        DragonflySwitch::configureEntryRouting(config);
+        if (source == "file") DragonflySwitch::loadFlowScores(path);
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        auto& entry = *static_cast<DragonflySwitch*>(topology.switches[1]);
+        const auto score = [&](PacketFlow& transport, uint64_t flow_id, uint64_t seq, uint64_t start, bool retry) {
+            auto* p = UecDataPacket::newpkt(transport, empty, seq, 4160,
+                retry ? UecDataPacket::DATA_RTX : UecDataPacket::DATA_PULL, 0, 12);
+            p->set_src(4);
+            p->set_messagelet({{0, flow_id, 0}, {8192, 1}, start});
+            entry.getNextHop(*p, nullptr);
+            const auto value = *p->service_priority();
+            p->free();
+            return value;
+        };
+        const auto first = score(flow, 7, 0, 100, false), later = score(other, 8, 0, 200, false);
+        assert(first == (source == "file" ? 1.5L : -100.0L) && later == (source == "file" ? -3e9L : -200.0L));
+        assert(score(flow, 7, 0, 100, true) == first); // a retransmission keeps the score of its flow
+        bool missing = false;
+        try { score(third, 9, 0, 300, false); } catch (const std::invalid_argument&) { missing = true; }
+        assert(missing == (source == "file"));
+    }
+    for (const std::string text : {"", "7 1\n7 2\n", "7 1\n8 x\n"}) {
+        write(text);
+        bool rejected = false;
+        try { DragonflySwitch::loadFlowScores(path); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
+    std::remove(path.c_str());
+    const auto invalid = [](auto change) {
+        MessageletConfig config;
+        config.runtime.routing_mode = MessageletConfig::RoutingMode::ENTRY_SWITCH;
+        change(config);
+        try { config.validate(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    assert(invalid([](auto& c) { c.scheduling.priority_source = "flow_start"; })); // without priority dequeue
+    assert(invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.priority_source = "file"; }));
+    assert(invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.priority_file = "f"; }));
+    assert(invalid([](auto& c) { c.scheduling.nic_order = "x"; }));
+    assert(!invalid([](auto& c) { c.scheduling.nic_order = "oldest_flow"; }));
+}
+
 void checkReturnCells() {
     RtxDiagnosis::enable("rtx_diagnosis_test", 100, 1); // writes its files to the working directory
     auto& log = *RtxDiagnosis::get();
@@ -958,6 +1095,8 @@ int main(int argc, char** argv) {
         checkPriorityDequeue();
         checkServicePriorityCommit();
         checkJoinSlackServicePriority();
+        checkFrozenKeys();
+        checkFlowStartAndFilePriority();
         std::cout << "Priority dequeue tests passed\n";
         return 0;
     }

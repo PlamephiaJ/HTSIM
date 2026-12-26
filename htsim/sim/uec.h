@@ -55,6 +55,8 @@ public:
 
     // handle traffic sources.
     const Route* requestSending(UecSrc& src);
+    // scheduling.nic_order "oldest_flow" (default false: round robin).
+    static bool _oldest_flow_first;
     void startSending(UecSrc& src, mem_b pkt_size, const Route* rt);
     void cantSend(UecSrc& src);
 
@@ -122,6 +124,16 @@ public:
     // Write one CSV row per completed flow to path: packets sent and
     // retransmissions by cause. Off unless called.
     static void enableRetransmissionLog(const std::string& path);
+    // Time in the queue of the sender NIC: from asking for the busy link until the packet is sent. A flow that
+    // asks right after sending also waits for its own packet to leave the link.
+    struct NicWait {
+        simtime_picosec asked = 0, total = 0;
+        uint64_t queue = 0;   // sum of the flows already waiting when it asked
+        uint32_t sends = 0, refused = 0; // turns used, and turns lost because the window had closed
+    } nic_wait;
+    // Write one CSV row per completed flow with its nic_wait. Off unless called.
+    static void enableNicWaitLog(const std::string& path);
+    simtime_picosec flowStartTime() const { return _flow_start_time; }
     struct NsccStats {
         mem_b inc_fair_bytes;
         mem_b inc_prop_bytes;
@@ -436,7 +448,7 @@ public:
     void setSrc(uint32_t src) { _srcaddr = src; }
     uint32_t             _srcaddr;
     simtime_picosec last_data_sent_time;
-    simtime_picosec _flow_start_time;
+    simtime_picosec _flow_start_time = 0;
 
 private:
     bool quick_adapt(bool is_loss, bool skip, simtime_picosec delay);

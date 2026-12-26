@@ -30,6 +30,7 @@ struct MessageletMeta {
 struct MessageletInfo {
     MessageletKey key;
     MessageletMeta meta;
+    uint64_t flow_start_ps = 0; // read only by scheduling.priority_source "flow_start"
 };
 
 #endif

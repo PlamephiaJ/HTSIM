@@ -1,5 +1,6 @@
 // -*- c-basic-offset: 4; indent-tabs-mode: nil -*-
 #include "dragonfly_switch.h"
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <random>
@@ -17,6 +18,7 @@ uint16_t DragonflySwitch::_trim_size = 0;
 DragonflySwitch::RoutingStrategy DragonflySwitch::_routing_strategy = DragonflySwitch::MINIMAL;
 uint32_t DragonflySwitch::_routing_seed = 33;
 MessageletConfig DragonflySwitch::_entry_config;
+std::unordered_map<uint64_t, double> DragonflySwitch::_flow_scores;
 
 string ntoa(double n);
 string itoa(uint64_t n);
@@ -406,6 +408,28 @@ long double DragonflySwitch::randomPriority(const MessageletKey& key) {
     return x / 18446744073709551616.0L;
 }
 
+void DragonflySwitch::loadFlowScores(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("Cannot open flow scores " + path);
+    _flow_scores.clear();
+    uint64_t flow_id = 0;
+    double score = 0;
+    while (in >> flow_id >> score)
+        if (!_flow_scores.emplace(flow_id, score).second)
+            throw std::invalid_argument("Duplicate flow " + std::to_string(flow_id) + " in " + path);
+    if (!in.eof() || _flow_scores.empty()) throw std::invalid_argument("Malformed flow scores " + path);
+}
+
+long double DragonflySwitch::diagnosticPriority(const MessageletInfo& info) {
+    const auto& source = _entry_config.scheduling.priority_source;
+    if (source == "random") return randomPriority(info.key);
+    if (source == "flow_start") return -static_cast<long double>(info.flow_start_ps);
+    const auto score = _flow_scores.find(info.key.flow_id);
+    if (score == _flow_scores.end())
+        throw std::invalid_argument("No score for flow " + std::to_string(info.key.flow_id));
+    return score->second;
+}
+
 void DragonflySwitch::routeEntryPacket(Packet& packet) {
     auto& data = static_cast<UecDataPacket&>(packet);
     const auto& info = *data.messagelet();
@@ -432,8 +456,8 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
             route.path_id = (first << 16) | second;
         }
         const auto corridor = gra.corridorForRoute(packet.src(), packet.dst(), route.path_id);
-        const auto service_priority = _entry_config.scheduling.randomPriority() ?
-            std::optional<long double>(randomPriority(info.key)) : _entry_config.scheduling.priority_dequeue ?
+        const auto service_priority = !_entry_config.scheduling.strategyPriority() ?
+            std::optional<long double>(diagnosticPriority(info)) : _entry_config.scheduling.priority_dequeue ?
             gra.servicePriority(info.key, packet.src(), packet.dst(), info.meta.mlet_size, eventlist().now() / 1000) :
             std::nullopt;
         if (_entry_config.logging.trace_decisions) {

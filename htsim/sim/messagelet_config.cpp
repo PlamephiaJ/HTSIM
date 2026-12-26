@@ -94,6 +94,9 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
     }
     readOptional(tree, "scheduling.priority_dequeue", config.scheduling.priority_dequeue, filename);
     readOptional(tree, "scheduling.priority_source", config.scheduling.priority_source, filename);
+    readOptional(tree, "scheduling.priority_file", config.scheduling.priority_file, filename);
+    readOptional(tree, "scheduling.nic_order", config.scheduling.nic_order, filename);
+    readOptional(tree, "scheduling.priority_key", config.scheduling.priority_key, filename);
     readOptional(tree, "scheduling.fifo_delay_feedback", config.scheduling.fifo_delay_feedback, filename);
     readOptional(tree, "routing.reroute_retransmissions", config.routing.reroute_retransmissions, filename);
     readOptional(tree, "logging.trace_decisions", config.logging.trace_decisions, filename);
@@ -105,10 +108,12 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
     readOptional(tree, "logging.priority_history", config.logging.priority_history, filename);
     readOptional(tree, "logging.queue_service", config.logging.queue_service, filename);
     readOptional(tree, "logging.retransmissions", config.logging.retransmissions, filename);
+    readOptional(tree, "logging.nic_wait", config.logging.nic_wait, filename);
     readOptional(tree, "logging.rtx_diagnosis", config.logging.rtx_diagnosis, filename);
     readOptional(tree, "logging.rtx_diagnosis_window_us", config.logging.rtx_diagnosis_window_us, filename);
     readOptional(tree, "logging.rtx_diagnosis_sample", config.logging.rtx_diagnosis_sample, filename);
     readOptional(tree, "estimation.implementation", config.estimation.implementation, filename);
+    readOptional(tree, "estimation.cold_start", config.estimation.cold_start, filename);
 
     if (schema_version != kSchemaVersion) {
         throw std::runtime_error("Unsupported messagelet config schema_version " +
@@ -126,6 +131,10 @@ void MessageletConfig::validate() const {
         throw std::invalid_argument("Unsupported soft claim priority '" + routing.soft_claim.priority + "'");
     if (estimation.implementation != "full" && estimation.implementation != "incremental")
         throw std::invalid_argument("Unsupported estimation implementation '" + estimation.implementation + "'");
+    if (estimation.cold_start != "nominal" && estimation.cold_start != "size_class")
+        throw std::invalid_argument("Unsupported estimation cold_start '" + estimation.cold_start + "'");
+    if (estimation.sizeClass() && routing.soft_claim.priority != "global_slack_online")
+        throw std::invalid_argument("cold_start 'size_class' requires the global_slack_online strategy");
     if (routing.soft_claim.policy != "dag_priority")
         throw std::invalid_argument("Unsupported soft claim policy '" + routing.soft_claim.policy + "'");
     if (routing.soft_claim.enabled &&
@@ -135,12 +144,23 @@ void MessageletConfig::validate() const {
     if (scheduling.priority_dequeue &&
         (runtime.mode != Mode::Label || runtime.routing_mode != RoutingMode::ENTRY_SWITCH))
         throw std::invalid_argument("Priority dequeue requires label ENTRY_SWITCH");
-    if (scheduling.priority_source != "strategy" && scheduling.priority_source != "random")
+    if (!scheduling.strategyPriority() && scheduling.priority_source != "random" &&
+        scheduling.priority_source != "flow_start" && scheduling.priority_source != "file")
         throw std::invalid_argument("Unsupported scheduling.priority_source '" + scheduling.priority_source + "'");
-    if (!scheduling.priority_dequeue && (scheduling.randomPriority() || scheduling.fifo_delay_feedback))
-        throw std::invalid_argument("priority_source 'random' and fifo_delay_feedback require priority_dequeue");
-    if (scheduling.randomPriority() && routing.soft_claim.enabled)
-        throw std::invalid_argument("priority_source 'random' is not supported with soft claim");
+    if (!scheduling.priority_dequeue && (!scheduling.strategyPriority() || scheduling.fifo_delay_feedback))
+        throw std::invalid_argument("priority_source '" + scheduling.priority_source +
+                                    "' and fifo_delay_feedback require priority_dequeue");
+    if ((scheduling.priority_source == "file") == scheduling.priority_file.empty())
+        throw std::invalid_argument("priority_source 'file' and priority_file require each other");
+    if (scheduling.nic_order != "round_robin" && scheduling.nic_order != "oldest_flow")
+        throw std::invalid_argument("Unsupported scheduling.nic_order '" + scheduling.nic_order + "'");
+    if (!scheduling.slackKey() && scheduling.priority_key != "remaining_path" && scheduling.priority_key != "latest_finish")
+        throw std::invalid_argument("Unsupported scheduling.priority_key '" + scheduling.priority_key + "'");
+    if (!scheduling.slackKey() && (!scheduling.priority_dequeue || !scheduling.strategyPriority() ||
+        (routing.soft_claim.priority != "global_slack" && routing.soft_claim.priority != "global_slack_online")))
+        throw std::invalid_argument("priority_key '" + scheduling.priority_key + "' requires priority_dequeue with a global slack strategy");
+    if (!scheduling.strategyPriority() && routing.soft_claim.enabled)
+        throw std::invalid_argument("priority_source '" + scheduling.priority_source + "' is not supported with soft claim");
     if (routing.reroute_retransmissions &&
         (runtime.routing_mode != RoutingMode::ENTRY_SWITCH || routing.network_decision == "none" ||
          routing.soft_claim.enabled))

@@ -85,6 +85,8 @@ public:
     // Set before constructing switches; preserve HTSim's default seed 33.
     static void set_routing_seed(uint32_t seed) { _routing_seed = seed; }
     static void configureEntryRouting(const MessageletConfig& config) { _entry_config = config; }
+    // scheduling.priority_source "file": the score of every flow, by its ID in the workload DAG.
+    static void loadFlowScores(const std::string& path);
 
 private:
     SwitchType _type;
@@ -131,7 +133,10 @@ private:
         std::optional<long double> service_priority;
     };
     std::map<MessageletKey, EntryRoute> _entry_routes;
+    static std::unordered_map<uint64_t, double> _flow_scores;
     static long double randomPriority(const MessageletKey& key);
+    // The score of a flow whose scheduling.priority_source is not "strategy".
+    static long double diagnosticPriority(const MessageletInfo& info);
     void routeEntryPacket(Packet& packet);
 };
 
