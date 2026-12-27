@@ -96,6 +96,7 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
     readOptional(tree, "scheduling.priority_source", config.scheduling.priority_source, filename);
     readOptional(tree, "scheduling.priority_file", config.scheduling.priority_file, filename);
     readOptional(tree, "scheduling.nic_order", config.scheduling.nic_order, filename);
+    readOptional(tree, "scheduling.trim_victim", config.scheduling.trim_victim, filename);
     readOptional(tree, "scheduling.priority_key", config.scheduling.priority_key, filename);
     readOptional(tree, "scheduling.fifo_delay_feedback", config.scheduling.fifo_delay_feedback, filename);
     readOptional(tree, "routing.reroute_retransmissions", config.routing.reroute_retransmissions, filename);
@@ -154,6 +155,10 @@ void MessageletConfig::validate() const {
         throw std::invalid_argument("priority_source 'file' and priority_file require each other");
     if (scheduling.nic_order != "round_robin" && scheduling.nic_order != "oldest_flow")
         throw std::invalid_argument("Unsupported scheduling.nic_order '" + scheduling.nic_order + "'");
+    if (scheduling.trim_victim != "newest" && scheduling.trim_victim != "least_urgent" && scheduling.trim_victim != "random")
+        throw std::invalid_argument("Unsupported scheduling.trim_victim '" + scheduling.trim_victim + "'");
+    if (scheduling.trim_victim != "newest" && !scheduling.priority_dequeue)
+        throw std::invalid_argument("trim_victim '" + scheduling.trim_victim + "' requires priority_dequeue");
     if (!scheduling.slackKey() && scheduling.priority_key != "remaining_path" && scheduling.priority_key != "latest_finish")
         throw std::invalid_argument("Unsupported scheduling.priority_key '" + scheduling.priority_key + "'");
     if (!scheduling.slackKey() && (!scheduling.priority_dequeue || !scheduling.strategyPriority() ||

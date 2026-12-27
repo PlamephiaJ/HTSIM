@@ -366,6 +366,10 @@ int main(int argc, char** argv) {
         if (!config.scheduling.priority_file.empty())
             DragonflySwitch::loadFlowScores(config.scheduling.priority_file);
         UecNIC::_oldest_flow_first = config.scheduling.nic_order == "oldest_flow";
+        if (config.scheduling.trim_victim == "least_urgent")
+            CompositeQueue::setTrimVictim(CompositeQueue::TrimVictim::LEAST_URGENT);
+        else if (config.scheduling.trim_victim == "random")
+            CompositeQueue::setTrimVictim(CompositeQueue::TrimVictim::RANDOM);
         if (!config.logging.rtx_diagnosis.empty())
             RtxDiagnosis::enable(config.logging.rtx_diagnosis, config.logging.rtx_diagnosis_window_us,
                                  config.logging.rtx_diagnosis_sample);

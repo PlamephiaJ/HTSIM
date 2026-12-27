@@ -61,14 +61,17 @@ bool CompositeQueue::hasWaitingData() {
     return _priority_data ? !_priority_data->waiting.empty() : !_enqueued_low.empty();
 }
 
+std::optional<long double> CompositeQueue::servicePriority(const Packet& packet) {
+    return packet.type() == UECDATA ? static_cast<const UecDataPacket&>(packet).service_priority() : std::nullopt;
+}
+
 void CompositeQueue::enqueueData(Packet* packet) {
     if (!_priority_data) {
         _enqueued_low.push(packet);
         return;
     }
 
-    const auto priority = packet->type() == UECDATA ?
-        static_cast<const UecDataPacket&>(*packet).service_priority() : std::nullopt;
+    const auto priority = servicePriority(*packet);
     auto& data = *_priority_data;
     const auto arrival = data.next_arrival++;
     const auto inserted = data.waiting.emplace(PriorityDataQueue::Key{priority, arrival}, packet);
@@ -246,11 +249,33 @@ bool CompositeQueue::canReplaceNewestData(mem_b size) const {
     return !arrivals.empty() && _queuesize_low - arrivals.rbegin()->second->second->size() + size <= _maxsize;
 }
 
-Packet* CompositeQueue::evictNewestData() {
+CompositeQueue::TrimVictim CompositeQueue::_trim_victim = CompositeQueue::TrimVictim::NEWEST;
+
+bool CompositeQueue::canReplaceWaitingData(const Packet& arriving) {
+    if (!_priority_data || _trim_victim == TrimVictim::NEWEST)
+        return drand() < 0.5 && canReplaceNewestData(arriving.size());
+
+    auto& data = *_priority_data;
+    if (data.waiting.empty()) return false;
+    auto victim = std::prev(data.waiting.end());
+    if (_trim_victim == TrimVictim::RANDOM) {
+        const size_t pick = random() % (data.waiting.size() + 1);
+        if (pick == data.waiting.size()) return false;
+        victim = std::next(data.waiting.begin(), pick);
+    } else if (!(servicePriority(arriving) > victim->first.priority)) {
+        return false; // among equal scores the newest packet, the arriving one, is served last
+    }
+    if (_queuesize_low - victim->second->size() + arriving.size() > _maxsize) return false;
+    data.victim = victim->first.arrival;
+    return true;
+}
+
+Packet* CompositeQueue::evictWaitingData() {
     if (!_priority_data) return _enqueued_low.pop_front();
 
     auto& data = *_priority_data;
-    const auto last = std::prev(data.arrivals.end());
+    const auto last = data.victim ? data.arrivals.find(*data.victim) : std::prev(data.arrivals.end());
+    data.victim.reset();
     Packet* packet = last->second->second;
     data.waiting.erase(last->second);
     data.arrivals.erase(last);
@@ -397,7 +422,7 @@ void CompositeQueue::receivePacket(Packet& pkt)
     if (!pkt.header_only()){
         if (auto* queue = diagnosis(pkt))
             RtxDiagnosis::get()->arrival(*queue, static_cast<UecDataPacket&>(pkt), eventlist().now());
-        if (_queuesize_low+pkt.size() <= _maxsize || (drand()<0.5 && canReplaceNewestData(pkt.size()))) {
+        if (_queuesize_low+pkt.size() <= _maxsize || canReplaceWaitingData(pkt)) {
             //regular packet; don't drop the arriving packet
 
             // we are here because either the queue isn't full or,
@@ -411,7 +436,7 @@ void CompositeQueue::receivePacket(Packet& pkt)
                     assert(0);
                 }
                 //take last packet from low prio queue, make it a header and place it in the high prio queue
-                Packet* booted_pkt = evictNewestData();
+                Packet* booted_pkt = evictWaitingData();
                 _queuesize_low -= booted_pkt->size();
                 if (_logger) _logger->logQueue(*this, QueueLogger::PKT_UNQUEUE, *booted_pkt);
 

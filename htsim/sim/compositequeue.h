@@ -31,6 +31,11 @@ class CompositeQueue : public Queue {
     // Measure every data packet's wait against the wait it would have had in first-come-
     // first-served order, for scheduling.fifo_delay_feedback and logging.rtx_diagnosis.
     static void enableWaitTracking() { _track_waits = true; }
+    // Which data packet a full queue with priority dequeue trims (scheduling.trim_victim). NEWEST: the
+    // arriving or the newest waiting packet, at even odds and whatever their scores, as FIFO queues do.
+    // LEAST_URGENT: the one served last among the arriving and all waiting packets. RANDOM: any of them.
+    enum class TrimVictim { NEWEST, LEAST_URGENT, RANDOM };
+    static void setTrimVictim(TrimVictim victim) { _trim_victim = victim; }
     virtual void receivePacket(Packet& pkt);
     virtual void doNextEvent();
     // should really be private, but loggers want to see
@@ -117,10 +122,11 @@ private:
         };
 
         std::map<Key, Packet*> waiting;
-        // Overflow still trims the newest waiting arrival, regardless of score.
+        // By default overflow trims the newest waiting arrival, regardless of score.
         std::map<uint64_t, decltype(waiting)::iterator> arrivals;
         uint64_t next_arrival = 0;
         Packet* in_service = nullptr;
+        std::optional<uint64_t> victim; // arrival chosen by canReplaceWaitingData
     };
 
     std::unique_ptr<PriorityDataQueue> _priority_data;
@@ -137,7 +143,11 @@ public:
     // packets trimmed or dropped on overflow, and services of retransmissions.
     static void enableServiceAudit(const std::string& path);
 private:
+    static std::optional<long double> servicePriority(const Packet& packet);
+    // The queue is full: whether to trim a waiting packet, chosen here, instead of the arriving one.
+    bool canReplaceWaitingData(const Packet& arriving);
     bool canReplaceNewestData(mem_b size) const;
+    static TrimVictim _trim_victim;
     static bool _track_waits;
     simtime_picosec _data_service_start = 0;
     RtxDiagnosis::QueueState* _diagnosis = nullptr;
@@ -145,7 +155,7 @@ private:
     RtxDiagnosis::QueueState* diagnosis(const Packet& packet);
     void trackArrival(Packet& packet);
     void trackDeparture(Packet& packet);
-    Packet* evictNewestData();
+    Packet* evictWaitingData();
 };
 
 #endif

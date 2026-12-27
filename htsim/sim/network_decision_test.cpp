@@ -469,6 +469,42 @@ void checkPriorityDequeue() {
     assert((sink.departures == decltype(sink.departures){{0, false}, {1, true}}));
 }
 
+void checkTrimVictim() {
+    // Room for the packet in service and two waiting ones; scores 1 and 2 wait when 3 arrives, then 0.
+    auto& events = EventList::getTheEventList();
+    using Victim = CompositeQueue::TrimVictim;
+    auto run = [&](Victim victim) {
+        CompositeQueue::setTrimVictim(victim);
+        CompositeQueue queue(speedFromGbps(200), 3 * 4160, events, nullptr, 64);
+        queue.enablePriorityDequeue();
+        DepartureSink sink;
+        Route route;
+        route.push_back(&sink);
+        PacketFlow flow(nullptr);
+        for (packetid_t score : {9, 1, 2, 3, 0}) {
+            auto* packet = UecDataPacket::newpkt(flow, route, score, 4160, UecBasePacket::DATA_PULL, 0);
+            packet->set_service_priority(score);
+            queue.receivePacket(*packet);
+        }
+        while (events.doNextEvent()) {}
+        assert(queue.queuesize() == 0);
+        CompositeQueue::setTrimVictim(Victim::NEWEST);
+        return sink.departures;
+    };
+    using Departures = decltype(DepartureSink::departures);
+    // 3 replaces 1, the least urgent waiting packet although it is the oldest; 0 is trimmed on arrival.
+    assert((run(Victim::LEAST_URGENT) == Departures{{9, false}, {1, true}, {0, true}, {3, false}, {2, false}}));
+    std::set<packetid_t> trimmed;
+    for (int i = 0; i < 200; ++i) {
+        const auto departures = run(Victim::RANDOM);
+        assert(departures.size() == 5);
+        size_t full = 0;
+        for (const auto& [id, header] : departures) header ? (void)trimmed.insert(id) : (void)++full;
+        assert(full == 3);
+    }
+    assert((trimmed == std::set<packetid_t>{0, 1, 2, 3})); // never the packet in service
+}
+
 void checkServicePriorityCommit() {
     auto& events = EventList::getTheEventList();
     DragonflySwitch::set_config(DragonflySwitch::ENTRY_SWITCH, false, 64);
@@ -869,6 +905,9 @@ void checkFlowStartAndFilePriority() {
     assert(invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.priority_file = "f"; }));
     assert(invalid([](auto& c) { c.scheduling.nic_order = "x"; }));
     assert(!invalid([](auto& c) { c.scheduling.nic_order = "oldest_flow"; }));
+    assert(invalid([](auto& c) { c.scheduling.trim_victim = "least_urgent"; })); // without priority dequeue
+    assert(invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.trim_victim = "x"; }));
+    assert(!invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.trim_victim = "least_urgent"; }));
 }
 
 void checkReturnCells() {
@@ -1093,6 +1132,7 @@ int main(int argc, char** argv) {
     Packet::set_packet_size(4160);
     if (argc > 1 && std::string(argv[1]) == "priority_dequeue") {
         checkPriorityDequeue();
+        checkTrimVictim();
         checkServicePriorityCommit();
         checkJoinSlackServicePriority();
         checkFrozenKeys();

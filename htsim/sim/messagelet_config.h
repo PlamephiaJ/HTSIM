@@ -96,6 +96,11 @@ struct MessageletConfig {
         // "oldest_flow": the flow that started first among those allowed to send. A packet in
         // transmission is not interrupted; control packets keep their share.
         std::string nic_order = "round_robin";
+        // Which data packet a full switch queue trims, with priority_dequeue. "newest": the arriving or the
+        // newest waiting one, whatever their scores. "least_urgent": the one that would be served last,
+        // the arriving packet included. "random": any of them, a control that also frees slots but
+        // ignores the scores.
+        std::string trim_victim = "newest";
     } scheduling;
 
     struct EstimationSettings {
