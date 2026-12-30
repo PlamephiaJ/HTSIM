@@ -169,6 +169,11 @@ void MessageletRuntime::eventFinished(const EventOver& event) {
 }
 
 void MessageletRuntime::reportNetworkFlowCompletion(const UecSrc& source, uint64_t start_ps, uint64_t end_ps) {
+    if (_measured_work) {
+        const auto& state = flowState(source);
+        if (!state.has_flow_id) throw std::logic_error("Measured flow has no DAG flow identity");
+        _measured_work->completed({state.dag_id, state.flow_id}, source.firstSentTime(), end_ps);
+    }
     if (!_fct_predictor) return;
     // UecSrc allocation/transport IDs are deliberately not used as DAG IDs.
     const auto& state = flowState(source);
@@ -296,14 +301,21 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
         }
     }
     auto graph = buildGraGoalGraph(parser, dagId(),
-        (_routing_config_loaded || _flow_metadata_loaded) ? &identities : nullptr);
-    if (!rank_dags.empty() && (!_config.scheduling.slackKey() || !_config.scheduling.priority_file.empty()))
-        throw std::invalid_argument("priority_key '" + _config.scheduling.priority_key + "' and priority_file '" +
-                                    _config.scheduling.priority_file + "' do not support several DAGs");
+        (_routing_config_loaded || _flow_metadata_loaded) ? &identities : nullptr,
+        [&](uint32_t rank, uint8_t nic) { return _goal_runtime.getHtsimNodeNumber(rank, nic); });
+    if (!rank_dags.empty() && (!_config.scheduling.slackKey() || !_config.scheduling.priority_file.empty() ||
+        _config.scheduling.priority_source == "static_graph" || _config.scheduling.static_work != "path" ||
+        _config.routing.traffic_plan))
+        throw std::invalid_argument("priority_key '" + _config.scheduling.priority_key + "', priority_source '" +
+                                    _config.scheduling.priority_source + "', priority_file '" +
+                                    _config.scheduling.priority_file + "' or routing.traffic_plan do not support several DAGs");
     const bool share_progress = !_config.routing.soft_claim.enabled;
-    if (rank_dags.empty()) topology->initializeGraStaticGraphs({std::move(graph.dag)}, share_progress);
+    if (rank_dags.empty()) topology->initializeGraStaticGraphs({std::move(graph.dag)}, share_progress,
+        _config.scheduling.static_work == "nic" ? GraStaticGraph::Work::NIC : GraStaticGraph::Work::PATH);
     else topology->initializeGraStaticGraphs(partitionGraGoalDag(std::move(graph.dag), rank_dags), share_progress);
     if (_config.scheduling.priority_dequeue) topology->enablePriorityDequeue();
+    if (_config.routing.traffic_plan) topology->planTrafficOfStaticGraph();
+    if (_config.scheduling.speed_evidence > 0) _measured_work = topology->measureWork(_config.scheduling.speed_evidence);
     if (_config.routing.soft_claim.enabled ||
         (_config.scheduling.priority_dequeue && _config.scheduling.strategyPriority())) {
         if (_config.routing.soft_claim.priority == "global_slack_online")
@@ -451,6 +463,22 @@ const MessageletInfo& MessageletRuntime::messageletInfo(const UecSrc& source, ui
     return state.messagelets.emplace(index, MessageletInfo{
         {state.dag_id, state.flow_id, index}, {payload, total}, source.flowStartTime()}).first->second;
 }
+
+std::optional<long double> MessageletRuntime::nicScore(const UecSrc& source) {
+    const auto& state = flowState(source);
+    auto& topology = *_goal_runtime.getDragonflyTopology();
+    const auto& gra = topology.groupRoutingAgent(topology.get_host_switch(state.from) / topology.get_a());
+    if (_config.scheduling.nic_order == "deadline") {
+        const auto& info = messageletInfo(source, 0);
+        return gra.servicePriority(info.key, state.from, state.to, info.meta.mlet_size,
+                                   EventList::getTheEventList().now() / 1000);
+    }
+    // The static graph is the same everywhere: the host reads its own copy, not the state of the GRA.
+    if (!gra.staticGraph().dTable().count({state.dag_id, state.flow_id})) return std::nullopt;
+    return gra.staticGraph().workAfter({state.dag_id, state.flow_id}, state.flow_size);
+}
+
+long double MessageletRuntime::randomRank(uint64_t flow_id) { return DragonflySwitch::randomPriority({0, flow_id, 0}); }
 
 void MessageletRuntime::bindPacket(const UecSrc& source, uint64_t index, uint64_t seqno, uint64_t bytes) {
     const auto info = messageletInfo(source, index);

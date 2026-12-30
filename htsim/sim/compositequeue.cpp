@@ -587,6 +587,17 @@ void CompositeQueue::receivePacket(Packet& pkt)
     }
 }
 
+mem_b CompositeQueue::queuesizeFor(const Packet& arriving) const {
+    if (!_priority_data || _queuesize_low + arriving.size() > _maxsize) return queuesize();
+    const auto priority = servicePriority(arriving);
+    mem_b ahead = _queuesize_high + (_priority_data->in_service ? _priority_data->in_service->size() : 0);
+    for (const auto& [key, packet] : _priority_data->waiting) { // most urgent first
+        if (key.priority < priority) break;
+        ahead += packet->size();
+    }
+    return ahead;
+}
+
 mem_b CompositeQueue::queuesize() const {
     return _queuesize_low + _queuesize_high;
 }

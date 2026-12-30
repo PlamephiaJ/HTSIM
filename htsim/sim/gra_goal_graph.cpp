@@ -6,7 +6,8 @@
 #include "lgs/Parser.hpp"
 
 GraGoalGraph buildGraGoalGraph(const Parser& parser, uint64_t dag_index,
-                              const FlowRoutingConfig* identities) {
+                              const FlowRoutingConfig* identities,
+                              const std::function<uint32_t(uint32_t, uint8_t)>& host) {
     using Task = std::pair<uint32_t, uint32_t>;
     using Message = std::tuple<uint32_t, uint32_t, uint32_t>; // src, dst, tag
     std::vector<std::vector<DeserializedNode>> ranks;
@@ -66,7 +67,9 @@ GraGoalGraph buildGraGoalGraph(const Parser& parser, uint64_t dag_index,
                 !logical.emplace(recv, GraStaticGraph::TaskBinding{index, GraStaticGraph::Event::RECEIVE_START}).second)
                 throw std::invalid_argument("GRA communication endpoint belongs to multiple flows");
             result.dag.nodes.push_back({GraStaticGraph::Type::COMM, entry.flow_id, node.Size, {},
-                                        entry.collective_id, entry.comm_position});
+                                        entry.collective_id, entry.comm_position,
+                                        host ? host(entry.src, node.Nic) : entry.src,
+                                        host ? host(entry.dst, node.Nic) : entry.dst});
             result.identities.sends.emplace(task, std::move(entry));
         }
     }

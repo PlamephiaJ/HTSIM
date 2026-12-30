@@ -108,6 +108,7 @@ class LogSimInterface {
     int lgs_L = 0;
     uint32_t lgs_S = 0;
     static bool print_stats_flows;
+    static bool merge_off_lane; // compute.merge_off_lane, see messagelet_config.h
 
   private:
     bool debug_prints = false;

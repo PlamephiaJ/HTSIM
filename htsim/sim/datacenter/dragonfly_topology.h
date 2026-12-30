@@ -2,6 +2,7 @@
 #ifndef DRAGONFLY_H
 #define DRAGONFLY_H
 #include <ostream>
+#include <map>
 #include <memory>
 #include "group_routing_agent.h"
 #include <unordered_map>
@@ -64,8 +65,18 @@ public:
     // Every group receives every report at once, so all views always agree. share_progress keeps one
     // view for all groups instead of a copy each. It requires that no group reacts to single
     // reports, i.e. no demand policy (Soft Claim).
-    void initializeGraStaticGraphs(std::vector<GraStaticGraph::Dag> dags, bool share_progress = false);
+    void initializeGraStaticGraphs(std::vector<GraStaticGraph::Dag> dags, bool share_progress = false,
+                                   GraStaticGraph::Work work = GraStaticGraph::Work::PATH);
     void enablePriorityDequeue();
+    // routing.traffic_plan: spreads the bytes of the static graph over the network. shares: of the ways from one switch
+    // to another, in the order of DragonflySwitch::waysTo(); nullptr without a plan or without traffic between them.
+    void planTrafficOfStaticGraph();
+    // scheduling.speed_evidence: shared by the GRAs of all groups; the caller reports the flows that end.
+    std::shared_ptr<MeasuredWork> measureWork(double evidence);
+    const std::vector<double>* plannedShares(uint32_t src_switch, uint32_t dst_switch) const {
+        const auto found = _planned_shares.find({src_switch, dst_switch});
+        return found == _planned_shares.end() ? nullptr : &found->second;
+    }
     void reportHostProgress(uint32_t host, const GraProgressReport& report);
     uint32_t get_p() { return _p; }
     uint32_t get_a() { return _a; }
@@ -94,6 +105,7 @@ public:
 private:
     std::vector<std::unique_ptr<GroupRoutingAgent>> _group_agents;
     bool _shared_progress = false;
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<double>> _planned_shares;
     void init_group_agents();
     uint32_t _p, _a, _h;
     mem_b _queue_size;

@@ -444,6 +444,16 @@ void checkPriorityDequeue() {
         enqueue(4, std::nullopt);
         enqueue(5, std::nullopt, true);
         assert(queue.queuesize() == 5 * 4160 + 64);
+        // Bytes ahead of an arrival: the header, the packet in service and equal or higher scores.
+        auto ahead = [&](std::optional<long double> priority) {
+            auto* packet = UecDataPacket::newpkt(flow, route, 9, 4160, UecBasePacket::DATA_PULL, 0);
+            packet->set_service_priority(priority);
+            const auto bytes = queue.queuesizeFor(*packet);
+            packet->free();
+            return bytes;
+        };
+        assert(ahead(-0.1L) == (enabled ? 1 : 5) * 4160 + 64 && ahead(-0.2L) == (enabled ? 3 : 5) * 4160 + 64);
+        assert(ahead(-0.7L) == (enabled ? 4 : 5) * 4160 + 64 && ahead(std::nullopt) == 5 * 4160 + 64);
         while (events.doNextEvent()) {}
         assert(queue.queuesize() == 0);
         const std::vector<std::pair<packetid_t, bool>> expected = enabled ?
@@ -465,6 +475,12 @@ void checkPriorityDequeue() {
         queue.receivePacket(*packet);
     }
     assert(queue.queuesize() == 4160 + 64);
+    { // a full queue counts whole, however urgent the arrival is
+        auto* packet = UecDataPacket::newpkt(flow, route, 9, 4160, UecBasePacket::DATA_PULL, 0);
+        packet->set_service_priority(5);
+        assert(queue.queuesizeFor(*packet) == 4160 + 64);
+        packet->free();
+    }
     while (events.doNextEvent()) {}
     assert((sink.departures == decltype(sink.departures){{0, false}, {1, true}}));
 }
@@ -847,6 +863,317 @@ void checkRandomPriorityAndReroute() {
     assert(!invalid([](auto& c) { c.logging.rtx_diagnosis = "d"; }));
 }
 
+// routing.live_packets on p4a2h2: host 4 (SW1) to host 12 (SW3). The ways are SW1-SW0-SW3, SW1-SW0-SW5-..,
+// SW1-SW6-.. and SW1-SW8-SW3.
+void checkDagWays() {
+    auto& events = EventList::getTheEventList();
+    events.setEndtime(1); // admission-only test: do not schedule queue departures
+    DragonflySwitch::set_config(DragonflySwitch::ENTRY_SWITCH, false, 64);
+    MessageletConfig config;
+    config.runtime.routing_mode = MessageletConfig::RoutingMode::ENTRY_SWITCH;
+    config.routing.network_decision = "commitment_aware_ugal";
+    config.routing.valiant_candidates = 3;
+    config.routing.reroute_retransmissions = true;
+    config.scheduling.priority_dequeue = true;
+    config.scheduling.priority_source = "flow_start"; // score = minus the start time: serves as the deadline
+    const uint64_t packets = 4;
+    std::vector<std::unique_ptr<PacketFlow>> flows;
+    for (const std::string ways : {"finish", "size"}) {
+        config.routing.dag_ways = ways;
+        config.validate();
+        DragonflySwitch::configureEntryRouting(config);
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        auto& gra = topology.groupRoutingAgent(0);
+        auto* to_exit = topology.queues_switch_switch[1][0]; // on the minimal way SW1-SW0-SW3
+        // Whether packet `seq` of a flow from SW1 to SW3 leaves SW1 on the minimal way.
+        auto minimal = [&](uint64_t flow, uint64_t deadline, uint64_t seq, bool retry = false) {
+            while (flows.size() <= flow) flows.push_back(std::make_unique<PacketFlow>(nullptr));
+            Route empty;
+            auto* p = UecDataPacket::newpkt(*flows[flow], empty, seq, 4096 + UecSrc::_hdr_size,
+                retry ? UecDataPacket::DATA_RTX : UecDataPacket::DATA_PULL, 0, 12);
+            p->set_src(4);
+            MessageletInfo info{{0, flow, 0}, {packets * 4096, 1}};
+            info.flow_start_ps = deadline;
+            p->set_messagelet(info);
+            auto* hop = static_cast<DragonflySwitch*>(topology.switches[1])->getNextHop(*p, nullptr);
+            p->free();
+            return hop->at(0) == to_exit;
+        };
+        const auto assigned = [&](uint64_t flow) {
+            const auto& list = gra.assignedTo(to_exit);
+            const auto found = list.find({0, flow, 0});
+            return found == list.end() ? 0 : found->second->bytes;
+        };
+        // A flow is charged in full to every link of its way in this group and leaves the list as it is sent.
+        assert(minimal(0, 50, 0) && assigned(0) == 3 * 4096);
+        assert(gra.assignedTo(topology.queues_switch_switch[0][3]).size() == 1);
+        assert(minimal(0, 50, 1, true) && assigned(0) == 3 * 4096); // another copy of a packet sends nothing new
+        for (uint64_t seq = 1; seq < packets; ++seq) assert(minimal(0, 50, seq));
+        assert(!assigned(0) && gra.assignedTo(topology.queues_switch_switch[0][3]).empty());
+        // A large flow that has yet to come: only those that must wait for it avoid its way, "size" always does.
+        gra.assign({0, 100, 0}, {-50.0L, 1000000, {to_exit}});
+        assert(!minimal(1, 60, 0) && !minimal(2, 50, 0)); // later or equal deadline
+        assert(minimal(3, 40, 0) == (ways == "finish"));
+        // The way is kept although the large flow is gone; resent copies choose for themselves.
+        gra.sent({0, 100, 0}, 1000000);
+        assert(!minimal(1, 60, 1) && minimal(1, 60, 0, true));
+        // dag_move: the rest of the flow follows, is charged to the new way only, and stays there while ways are alike.
+        config.routing.dag_move = true;
+        DragonflySwitch::configureEntryRouting(config);
+        assert(minimal(1, 60, 2) && assigned(1) == 4096 && minimal(1, 60, 3) && !assigned(1));
+        gra.assign({0, 101, 0}, {-50.0L, 1000000, {to_exit}});
+        assert(minimal(4, 40, 0) == (ways == "finish")); // the first packet of a flow chooses as before
+        assert(!minimal(5, 60, 0) && !assigned(5) && !minimal(5, 60, 1)); // still blocked: no way back
+        gra.sent({0, 101, 0}, 1000000);
+        config.routing.dag_move = false;
+        bool rejected = false;
+        try { gra.sent({0, 100, 0}, 1); } catch (const std::logic_error&) { rejected = true; }
+        assert(rejected);
+    }
+    // Scores that are no deadlines are refused.
+    config.scheduling.priority_source = "strategy";
+    config.scheduling.priority_key = "relative_slack";
+    bool rejected = false;
+    try { config.validate(); } catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+}
+
+void checkLiveWays() {
+    auto& events = EventList::getTheEventList();
+    events.setEndtime(1); // admission-only test: do not schedule queue departures
+    DragonflySwitch::set_config(DragonflySwitch::ENTRY_SWITCH, false, 64);
+    using Link = std::pair<uint32_t, uint32_t>;
+    using Load = std::map<Link, mem_b>;
+    MessageletConfig config;
+    config.runtime.routing_mode = MessageletConfig::RoutingMode::ENTRY_SWITCH;
+    config.routing.network_decision = "commitment_aware_ugal";
+    config.routing.valiant_candidates = 3;
+    config.routing.reroute_retransmissions = true;
+    std::vector<std::unique_ptr<SizedQueue>> queues;
+    std::vector<std::unique_ptr<PacketFlow>> flows;
+    // The switches visited by one packet of a new flow, walked hop by hop through getNextHop().
+    auto walk = [&](DragonflyTopology& topology, const Load& load, uint32_t from, uint32_t to, bool retry) {
+        for (const auto& [link, bytes] : load) {
+            auto*& queue = topology.queues_switch_switch[link.first][link.second];
+            if (auto* sized = dynamic_cast<SizedQueue*>(queue)) { // switches keep pointers: change, do not replace
+                sized->bytes = bytes;
+                continue;
+            }
+            queues.push_back(std::make_unique<SizedQueue>(events, bytes));
+            queues.back()->setRemoteEndpoint(queue->getRemoteEndpoint());
+            queue = queues.back().get();
+        }
+        flows.push_back(std::make_unique<PacketFlow>(nullptr));
+        Route empty;
+        auto* p = UecDataPacket::newpkt(*flows.back(), empty, 0, 4160,
+            retry ? UecDataPacket::DATA_RTX : UecDataPacket::DATA_PULL, 0, to);
+        p->set_src(from);
+        p->set_messagelet({{0, flows.back()->flow_id(), 0}, {4096, 1}});
+        std::vector<uint32_t> visited{topology.get_host_switch(from)};
+        while (visited.back() != topology.get_host_switch(to)) {
+            auto* hop = static_cast<DragonflySwitch*>(topology.switches[visited.back()])->getNextHop(*p, nullptr);
+            const auto length = visited.size();
+            for (uint32_t next = 0; next < topology.switches.size() && visited.size() == length; ++next)
+                if (topology.queues_switch_switch[visited.back()][next] == hop->at(0)) visited.push_back(next);
+            assert(visited.size() == length + 1 && visited.size() < 8);
+        }
+        p->free();
+        return visited;
+    };
+    using Way = std::vector<uint32_t>;
+    const mem_b full = 188 * 1024;
+    auto fresh = [&](const char* packets, const Load& load, uint32_t from = 4, uint32_t to = 12, bool retry = false) {
+        config.routing.live_packets = packets;
+        config.validate();
+        DragonflySwitch::configureEntryRouting(config);
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        const auto way = walk(topology, load, from, to, retry);
+        for (const auto& c : topology.groupRoutingAgent(topology.get_host_switch(from) / 2).snapshot().corridors)
+            assert(!c.r_bytes || !config.routing.liveAll()); // live packets commit nothing
+        return way;
+    };
+    // Idle, or the same everywhere: minimal.
+    assert((fresh("all", {}) == Way{1, 0, 3}));
+    assert((fresh("all", {{{1, 0}, full}, {{1, 6}, full}, {{1, 8}, full}}) == Way{1, 0, 3}));
+    // The local queue on the way to the exit counts, not only the exit.
+    assert((fresh("all", {{{1, 0}, full}, {{1, 6}, full}}) == Way{1, 8, 3}));
+    // The fullest queue decides, not the sum: two halves beat one that is full.
+    assert((fresh("all", {{{1, 0}, full / 2}, {{0, 3}, full / 2}, {{1, 6}, full}, {{1, 8}, full}}) == Way{1, 0, 3}));
+    // The detour through SW6 has 4 hops. With links of 1000 ns between and 500 ns inside groups at 200 Gb/s its
+    // own delay exceeds that of the minimal way by 1500 ns = 37500 bytes and 2 packets, 11.01 packets in all.
+    const auto sixth = [&](mem_b packets) {
+        return fresh("all", {{{1, 0}, 40 * 4160}, {{1, 8}, full}, {{1, 6}, packets * 4160}})[1] == 6;
+    };
+    assert(sixth(28) && !sixth(29));
+    // "multiply": 40 * 2 hops against 4 hops and the same extra delay.
+    config.routing.live_hops = "multiply";
+    assert(sixth(17) && !sixth(18));
+    config.routing.live_hops = "add";
+    // Queues of other groups are never read: SW8-SW3 is full, SW1-SW8 is not.
+    assert((fresh("all", {{{0, 3}, full}, {{0, 5}, full}, {{1, 6}, full}, {{8, 3}, full}}) == Way{1, 8, 3}));
+    // "retransmissions": a first copy keeps the committed decision, which does not see SW1-SW0.
+    const Load local{{{1, 0}, full}};
+    assert((fresh("retransmissions", local) == Way{1, 0, 3}));
+    assert((fresh("retransmissions", local, 4, 12, true) == Way{1, 8, 3}));
+    assert((fresh("none", local, 4, 12, true) == Way{1, 0, 3}));
+    // Same switch and same group (a = 2 has no third switch).
+    assert((fresh("all", {}, 4, 5) == Way{1}));
+    assert((fresh("all", {{{1, 0}, full}}, 4, 0) == Way{1, 0}));
+
+    // Four switches per group: a full link inside the group is avoided through a third switch.
+    config.routing.live_packets = "all";
+    DragonflySwitch::configureEntryRouting(config);
+    {
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 4, 2);
+        assert((walk(topology, {{{0, 1}, full}, {{0, 2}, full}}, 0, 4, false) == Way{0, 3, 1}));
+        // The second link inside the group counts too, although it belongs to another switch.
+        DragonflyTopology other(COMPOSITE, 1000000, nullptr, &events);
+        other.construct_topology(4, 4, 2);
+        assert((walk(other, {{{0, 1}, full}, {{2, 1}, full}}, 0, 4, false) == Way{0, 3, 1}));
+        // The label of every way leads getNextHop() along the way whose queues were read.
+        DragonflyTopology idle(COMPOSITE, 1000000, nullptr, &events);
+        idle.construct_topology(4, 4, 2);
+        std::set<Way> all;
+        Load load;
+        for (uint32_t egress = 0; egress < 4; ++egress)
+            for (uint32_t link = 0; link < 2; ++link) load[{egress, idle.get_target_switch(egress, link)}] = 0;
+        assert(load.size() == 8);
+        for (int i = 0; i < 8; ++i) { // block the global link just used
+            const auto way = walk(idle, load, 0, 20, false);
+            assert(way.back() == 5 && all.insert(way).second);
+            for (size_t h = 0; h + 1 < way.size(); ++h)
+                if (way[h] / 4 == 0 && way[h + 1] / 4 != 0) load[{way[h], way[h + 1]}] = full;
+        }
+        assert(all.size() == 8); // every global link of the group was used once
+    }
+
+    // Packets still in the switch's delay pipe count, although no queue holds them yet.
+    {
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        flows.push_back(std::make_unique<PacketFlow>(nullptr));
+        std::vector<uint32_t> first_hops;
+        for (uint64_t seq = 0; seq < 5; ++seq) {
+            Route empty;
+            auto* p = UecDataPacket::newpkt(*flows.back(), empty, seq, 4160, UecDataPacket::DATA_PULL, 0, 12);
+            p->set_src(4);
+            p->set_messagelet({{0, flows.back()->flow_id(), 0}, {5 * 4096, 1}});
+            topology.switches[1]->receivePacket(*p);
+            first_hops.push_back(p->pathid() >> 16);
+        }
+        // SW1-SW8-SW3 has two global links, 500 ns = 12500 bytes more than minimal: four packets outweigh it.
+        assert((first_hops == std::vector<uint32_t>{0, 0, 0, 0, 8}));
+    }
+    // routing.live_queue: the minimal way is full of packets that would let this one pass.
+    class LaxQueue : public SizedQueue { public: using SizedQueue::SizedQueue; mem_b queuesizeFor(const Packet&) const override { return 0; } };
+    for (const std::string count : {"ahead", "whole"}) {
+        config.routing.live_queue = count;
+        config.validate();
+        DragonflySwitch::configureEntryRouting(config);
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        LaxQueue queue(events, full);
+        queue.setRemoteEndpoint(topology.queues_switch_switch[1][0]->getRemoteEndpoint());
+        topology.queues_switch_switch[1][0] = &queue;
+        assert(walk(topology, {}, 4, 12, false)[1] == (count == "whole" ? 8 : 0));
+    }
+    // routing.traffic_plan: from SW1 to SW3 with idle queues. A flow from SW8 fills SW8-SW3, which SW1 cannot see.
+    config.routing.traffic_plan = true;
+    config.validate();
+    DragonflySwitch::configureEntryRouting(config);
+    std::vector<uint32_t> through_eight;
+    for (const bool other : {false, true}) {
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        using G = GraStaticGraph;
+        const uint64_t packets = 200, id = 1000000;
+        std::vector<G::Node> nodes{{G::Type::COMM, id, packets * 4096, {}, {}, {}, 4, 12}, {G::Type::COMM, id + 1, 4096, {}, {}, {}, 4, 5}};
+        if (other) nodes.push_back({G::Type::COMM, id + 2, packets * 4096 * 9, {}, {}, {}, 32, 13});
+        topology.initializeGraStaticGraphs({{0, nodes}});
+        assert(!topology.plannedShares(1, 3));
+        topology.planTrafficOfStaticGraph();
+        const auto& shares = *topology.plannedShares(1, 3);
+        assert(!topology.plannedShares(1, 1) && !topology.plannedShares(3, 1) && !!topology.plannedShares(8, 3) == other);
+        assert(shares.size() == 4 && std::abs(shares[0] + shares[1] + shares[2] + shares[3] - 1) < 1e-9);
+        flows.push_back(std::make_unique<PacketFlow>(nullptr));
+        std::map<uint32_t, uint32_t> ways; // by path label
+        for (uint64_t seq = 0; seq < packets; ++seq) {
+            Route empty;
+            auto* p = UecDataPacket::newpkt(*flows.back(), empty, seq, 4160, UecDataPacket::DATA_PULL, 0, 12);
+            p->set_src(4);
+            p->set_messagelet({{0, id, 0}, {packets * 4096, 1}});
+            static_cast<DragonflySwitch*>(topology.switches[1])->getNextHop(*p, nullptr);
+            ++ways[p->pathid()];
+            p->free();
+        }
+        // With idle queues every way gets its share, but for the few packets that its longer delay outweighs.
+        const auto eight = ways.count(8 << 16 | 3) ? ways.at(8 << 16 | 3) : 0;
+        const auto links = static_cast<DragonflySwitch*>(topology.switches[1])->linksTo(3);
+        size_t way = 0;
+        while (links[way].front() != topology.queues_switch_switch[1][8]) ++way;
+        assert(links[way].size() == 2 && links[way].back() == topology.queues_switch_switch[8][3]);
+        assert(std::abs(eight - shares[way] * packets) <= 12);
+        assert(other ? shares[way] < 0.1 : shares[way] > 0.3); // the other flow spreads too, so not zero
+        through_eight.push_back(eight);
+    }
+    assert(through_eight[1] * 3 < through_eight[0]);
+    const auto invalid = [&](auto change) {
+        auto changed = config;
+        change(changed);
+        try { changed.validate(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    assert(!invalid([](auto&) {}));
+    assert(invalid([](auto& c) { c.routing.live_packets = "retransmissions"; })); // the plan needs every packet
+    assert(invalid([](auto& c) { c.runtime.granularity = MessageletConfig::Granularity::Packet; }));
+    assert(invalid([](auto& c) { c.routing.live_queue = "x"; }));
+    assert(invalid([](auto& c) { c.routing.traffic_plan = false; c.routing.live_packets = "none"; })); // "whole" alone
+    assert(invalid([](auto& c) { c.routing.reroute_retransmissions = false; }));
+    DragonflySwitch::configureEntryRouting({});
+    events.setEndtime(0);
+}
+
+// "static_graph": the most work after the flow goes first, whenever it started; of equal flows the oldest.
+void checkStaticGraphPriority() {
+    auto& events = EventList::getTheEventList();
+    DragonflySwitch::set_config(DragonflySwitch::ENTRY_SWITCH, false, 64);
+    MessageletConfig config;
+    config.runtime.routing_mode = MessageletConfig::RoutingMode::ENTRY_SWITCH;
+    config.scheduling.priority_dequeue = true;
+    config.scheduling.priority_source = "static_graph";
+    config.validate();
+    DragonflySwitch::configureEntryRouting(config);
+    DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+    topology.construct_topology(4, 2, 2);
+    using G = GraStaticGraph;
+    topology.initializeGraStaticGraphs({{0, {
+        {G::Type::COMM, 7, 8192, {3}}, {G::Type::COMM, 8, 8192, {4}}, {G::Type::COMM, 9, 8192, {4}},
+        {G::Type::COMP, 0, 5, {}}, {G::Type::COMP, 0, 6, {}}}}});
+    std::vector<std::unique_ptr<PacketFlow>> flows;
+    const auto score = [&](uint64_t flow_id, uint64_t start) {
+        flows.push_back(std::make_unique<PacketFlow>(nullptr));
+        Route empty;
+        auto* p = UecDataPacket::newpkt(*flows.back(), empty, 0, 4160, UecDataPacket::DATA_PULL, 0, 12);
+        p->set_src(4);
+        p->set_messagelet({{0, flow_id, 0}, {8192, 1}, start});
+        static_cast<DragonflySwitch*>(topology.switches[1])->getNextHop(*p, nullptr);
+        const auto value = *p->service_priority();
+        p->free();
+        return value;
+    };
+    const uint64_t second = 1000000000000;
+    const auto less = score(7, 0), later = score(8, 9 * second), latest = score(9, 9 * second + 64);
+    assert(later > less && later == latest + 1);
+    config.runtime.granularity = MessageletConfig::Granularity::Packet;
+    bool rejected = false;
+    try { config.validate(); } catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    DragonflySwitch::configureEntryRouting({});
+}
+
 // A copy trimmed while waiting must count in the cell of its own arrival, not in a later one.
 // Diagnostic scores: the flow that started first, or the score that a file gives to every flow.
 void checkFlowStartAndFilePriority() {
@@ -904,7 +1231,23 @@ void checkFlowStartAndFilePriority() {
     assert(invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.priority_source = "file"; }));
     assert(invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.priority_file = "f"; }));
     assert(invalid([](auto& c) { c.scheduling.nic_order = "x"; }));
-    assert(!invalid([](auto& c) { c.scheduling.nic_order = "oldest_flow"; }));
+    for (const std::string source : {"static_graph", "flow_start", "strategy"})
+        for (const std::string work : {"path", "nic", "x"})
+            assert(invalid([&](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.priority_source = source;
+                                          c.scheduling.static_work = work; }) ==
+                   (work == "x" || (work == "nic" && source != "static_graph")));
+    for (const double evidence : {-0.1, 0.0, 0.4})
+        for (const std::string work : {"path", "nic"})
+            assert(invalid([&](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.priority_source = "static_graph";
+                                          c.scheduling.static_work = work; c.scheduling.speed_evidence = evidence; }) ==
+                   (evidence < 0 || (evidence > 0 && work == "path")));
+    for (const char* order : {"tail", "oldest_flow", "oldest_serial"})
+        assert(invalid([&](auto& c) { c.scheduling.nic_order = order; c.scheduling.nic_ties = "destination"; }) ==
+               (std::string(order) == "oldest_serial"));
+    assert(invalid([](auto& c) { c.scheduling.nic_order = "tail"; c.scheduling.nic_ties = "x"; }));
+    for (const char* order : {"oldest_flow", "oldest_serial", "tail", "deadline", "random", "oldest_random"})
+        assert(!invalid([&](auto& c) { c.scheduling.nic_order = order; }));
+    assert(invalid([](auto& c) { c.routing.dag_move = true; })); // without dag_ways
     assert(invalid([](auto& c) { c.scheduling.trim_victim = "least_urgent"; })); // without priority dequeue
     assert(invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.trim_victim = "x"; }));
     assert(!invalid([](auto& c) { c.scheduling.priority_dequeue = true; c.scheduling.trim_victim = "least_urgent"; }));
@@ -1146,6 +1489,17 @@ int main(int argc, char** argv) {
         checkRandomPriorityAndReroute();
         checkReturnCells();
         std::cout << "Retransmission diagnosis tests passed\n";
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "live_ways") {
+        checkLiveWays();
+        std::cout << "Live way tests passed\n";
+        return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "dag_ways") {
+        checkDagWays();
+        checkStaticGraphPriority();
+        std::cout << "DAG way tests passed\n";
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "entry_admission") {

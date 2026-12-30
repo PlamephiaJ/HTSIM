@@ -6,6 +6,7 @@
 #include <optional>
 #include <utility>
 #include <vector>
+#include "measured_work.h"
 #include "messagelet.h"
 #include "gra_static_graph.h"
 #include "gra_execution_progress.h"
@@ -15,6 +16,7 @@
 class DragonflyTopology;
 class Packet;
 class Queue;
+class BaseQueue;
 
 // Ground truth state for one group. A corridor is a directed global egress
 // queue plus its link. Q uses wire bytes; R uses original payload bytes.
@@ -41,6 +43,9 @@ public:
     // Installed once before GOAL scheduling; every group shares the same
     // immutable global result. Keys deliberately omit messagelet_idx.
     const GraStaticGraph& staticGraph() const;
+    // scheduling.speed_evidence, one object for all groups because all see the same progress; null when off.
+    void setMeasuredWork(std::shared_ptr<const MeasuredWork> work) { _measured_work = std::move(work); }
+    const MeasuredWork* measuredWork() const { return _measured_work.get(); }
     const GraExecutionProgress& executionProgress() const;
     GraExecutionProgress::Result receiveProgress(const GraProgressReport& report);
     std::vector<GraStaticGraph::EventKey> frontier(uint64_t dag_index) const {
@@ -80,6 +85,13 @@ public:
     // Stop counting a bound packet towards its messagelet's corridor: its next copy is routed anew.
     // No other corridor is charged; the copy counts there only once it is queued.
     void releasePacket(uint64_t transport_flow_id, uint64_t seqno);
+    // routing.dag_ways: the flows assigned to a link of this group and what their hosts have yet to send.
+    // Bytes leave the list as their packets pass the entry switch.
+    struct Assigned { long double score; uint64_t bytes; std::vector<BaseQueue*> links; };
+    void assign(Messagelet flow, Assigned to);
+    void sent(Messagelet flow, uint64_t bytes); // the last byte removes the flow
+    uint64_t unsent(Messagelet flow) const { return _assigned.at(flow).bytes; }
+    const std::map<Messagelet, const Assigned*>& assignedTo(const BaseQueue* link) const;
     void setTrace(bool enabled) { _trace = enabled; }
     void setEventTrace(bool enabled) { _trace_events = enabled; }
     // Append one CSV row per committed service priority to path (shared by all GRAs).
@@ -88,6 +100,7 @@ public:
 private:
     friend class DragonflyTopology;
     std::shared_ptr<const GraStaticGraph> _static_graph;
+    std::shared_ptr<const MeasuredWork> _measured_work;
     std::shared_ptr<GraExecutionProgress> _execution_progress; // see DragonflyTopology::initializeGraStaticGraphs
     void log(const char* action, Messagelet messagelet, const Commitment& state,
              uint64_t bytes, std::optional<uint64_t> seqno = std::nullopt) const;
@@ -99,6 +112,8 @@ private:
     std::map<Corridor, Queue*> _queues;
     std::map<Corridor, uint64_t> _remaining;
     std::map<Messagelet, Commitment> _commitments;
+    std::map<Messagelet, Assigned> _assigned;
+    std::map<const BaseQueue*, std::map<Messagelet, const Assigned*>> _assigned_to;
     std::unique_ptr<RoutingDemandPolicy> _demand_policy;
     double _demand_alpha = 1.0;
     uint64_t _demand_snapshot_id = 0; // trace-only, independent of Q/R version

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <stdexcept>
 #include <fstream>
 #include <sstream>
@@ -259,6 +260,9 @@ alpha = 4.0* scaling_factor_a*scaling_factor_b/base_rtt gamma_g = 0.8
 ////////////////////////////////////////////////////////////////
 
 bool UecNIC::_oldest_flow_first = false;
+UecNIC::Score UecNIC::_score = UecNIC::Score::NONE;
+bool UecNIC::_serial_ties = false;
+bool UecNIC::_ties_by_destination = false;
 
 UecNIC::UecNIC(id_t src_num, EventList& eventList, linkspeed_bps linkspeed, uint32_t ports)
     : EventSource(eventList, "uecNIC"), NIC(src_num)  {
@@ -298,9 +302,18 @@ const Route* UecNIC::requestSending(UecSrc& src) {
         src.nic_wait.queue += _active_srcs.size();
         auto place = _active_srcs.end();
         if (_oldest_flow_first) {
-            // Flows that started together keep the order in which they asked.
+            // Flows that tie keep the order in which they asked, that is, they take turns; with _serial_ties one
+            // of them goes first until it has nothing to send, and with _ties_by_destination their positions decide.
             place = _active_srcs.begin();
-            while (place != _active_srcs.end() && (*place)->flowStartTime() <= src.flowStartTime()) ++place;
+            const long double score = src.nicScore();
+            auto first = [&](UecSrc& other) {
+                const long double its = other.nicScore();
+                if (its != score) return its > score;
+                if (other.flowStartTime() != src.flowStartTime()) return other.flowStartTime() < src.flowStartTime();
+                if (_ties_by_destination) return other.nicPosition() <= src.nicPosition();
+                return !_serial_ties || other.flowId() < src.flowId();
+            };
+            while (place != _active_srcs.end() && first(**place)) ++place;
         }
         _active_srcs.insert(place, &src);
         return NULL;
@@ -308,6 +321,28 @@ const Route* UecNIC::requestSending(UecSrc& src) {
     assert(/*_active_srcs.empty() &&*/ _control.empty());
     uint32_t portnum = findFreePort();
     return src.getPortRoute(portnum);
+}
+
+mem_b UecNIC::place(UecSrc& src) {
+    if (_started_at != EventList::now()) _started.clear();
+    _started_at = EventList::now();
+    mem_b begin = 0;
+    for (const auto& other : _started)
+        if (other.score == src.nicScore() && other.dst == src.dst()) begin = other.end;
+    _started.push_back({src.nicScore(), src.dst(), begin + src.flowsize()});
+    return begin;
+}
+
+long double UecSrc::nicScore() {
+    if (_nic_score) return *_nic_score;
+    if (UecNIC::_score == UecNIC::Score::NONE) return 0;
+    if (UecNIC::_score == UecNIC::Score::GRAPH) {
+        _nic_score = _messagelet_runtime ? _messagelet_runtime->nicScore(*this).value_or(-1e30L) : 0;
+    } else {
+        _nic_score = MessageletRuntime::randomRank(_flow.flow_id());
+        if (UecNIC::_score == UecNIC::Score::OLDEST_RANDOM) *_nic_score -= flowStartTime();
+    }
+    return *_nic_score;
 }
 
 uint32_t UecNIC::findFreePort() {
@@ -1941,6 +1976,7 @@ void UecSrc::startConnection() {
     assert(!hasStarted());
     _last_event_time.emplace(eventlist().now());
     _flow_start_time = eventlist().now();
+    if (UecNIC::_ties_by_destination) _nic_begin = _nic.place(*this);
 
     /* cout << "Flow " << _name << " flowId " << flowId() << " " << _nodename << " starting at "
          << timeAsUs(eventlist().now()) << endl; */
@@ -2344,6 +2380,7 @@ mem_b UecSrc::sendNewPacket(const Route& route) {
     diagnoseSend(*p);
     p->sendOn();
     _highest_sent++;
+    if (!_stats.new_pkts_sent) _first_sent_time = eventlist().now();
     _stats.new_pkts_sent++;
     startRTO(eventlist().now());
 

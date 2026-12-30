@@ -43,6 +43,21 @@ namespace std
 static bool myprint = false;
 int LogSimInterface::percentage_lgs = 0;
 bool LogSimInterface::print_stats_flows = false;
+bool LogSimInterface::merge_off_lane = false;
+
+namespace {
+// By offset: is this operation a merge (compute.merge_off_lane)? Call before the first operation completes.
+std::vector<bool> findMerges(const SerializedGraph& schedule) {
+    const auto nodes = schedule.GetAllNodes();
+    std::vector<bool> merges(nodes.size(), false);
+    for (const auto& receive : nodes) {
+        if (receive.Type != OPTYPE_RECV || receive.DependOnMe.size() != 1 || !receive.StartDependOnMe.empty()) continue;
+        const auto& calc = nodes[receive.DependOnMe[0]];
+        merges[calc.offset] = calc.Type == OPTYPE_CALC && calc.DependenciesCnt == 1 && calc.Proc == receive.Proc;
+    }
+    return merges;
+}
+} // namespace
 
 
 static const bool lgs_print_event_stats = true;
@@ -406,13 +421,13 @@ int start_lgs(std::string filename_goal, LogSimInterface &lgs) {
     printf("filename is %s\n", filename_goal.c_str());
 
     Parser parser(filename_goal, false);
-    lgs_interface->htsim_api->initializeGoalGraph(parser);
-  
+
     const uint p = parser.schedules.size();
     const int ncpus = parser.GetNumCPU();
     const int nnics = parser.GetNumNIC();
     lgs_interface->htsim_api->setGoalRankMappingFromBinaryHeader(
         static_cast<uint32_t>(p), ncpus, nnics);
+    lgs_interface->htsim_api->initializeGoalGraph(parser); // reads which host every rank and NIC is
     for (uint32_t rank = 0; rank < p; ++rank) {
         parser.schedules[rank].SetProgressObserver(
             [api = lgs_interface->htsim_api, rank](uint32_t offset, bool finished, uint64_t time_ns, uint8_t nic) {
@@ -426,6 +441,16 @@ int start_lgs(std::string filename_goal, LogSimInterface &lgs) {
            ncpus,
            nnics,
            lgs_interface->htsim_api->total_nodes);
+    std::vector<std::vector<bool>> merges; // empty unless merge_off_lane
+    std::vector<btime_t> merge_end(p, 0);  // per host: these merges are not in nexto, which the finishing times printed at the end come from
+    if (LogSimInterface::merge_off_lane) {
+        size_t count = 0;
+        for (const auto& schedule : parser.schedules) {
+            merges.push_back(findMerges(schedule));
+            count += std::count(merges.back().begin(), merges.back().end(), true);
+        }
+        printf("[ATLAHS] merge_off_lane: %zu merges neither wait for their CPU nor occupy it\n", count);
+    }
     bool comm_dep_file_arg = false;
 
     
@@ -611,7 +636,8 @@ int start_lgs(std::string filename_goal, LogSimInterface &lgs) {
             switch(elem.type) {
             case OP_LOCOP: {
                 
-                if(nexto[elem.host][elem.proc] <= elem.time) { // local o available!
+                const bool off_lane = !merges.empty() && merges[elem.host][elem.offset];
+                if(off_lane || nexto[elem.host][elem.proc] <= elem.time) { // local o available!
 
                     if (elem.size == 0) { // Hack for 0 Computes
                       elem.size = 1;
@@ -627,7 +653,8 @@ int start_lgs(std::string filename_goal, LogSimInterface &lgs) {
                              elem.time, cpu_time,
                              elem.size);
                     }
-                    nexto[elem.host][elem.proc] = cpu_time;
+                    if (off_lane) merge_end[elem.host] = std::max(merge_end[elem.host], cpu_time);
+                    else nexto[elem.host][elem.proc] = cpu_time;
 
                     // Mark Compute As Started
                     parser.schedules[elem.host].MarkNodeAsStarted(elem.offset, elem.time);
@@ -1021,7 +1048,13 @@ int start_lgs(std::string filename_goal, LogSimInterface &lgs) {
               lgs_interface->htsim_simulate_until(can_simulate_until);
               just_running = true;
           }
-      } 
+      } else {
+          // Nothing is left in the network that GOAL could wait for. Only
+          // htsim_simulate_until() clears this flag, and it is not called now:
+          // the last flow would leave the loop spinning if another network
+          // event had the same timestamp.
+          lgs_interface->have_more = false;
+      }
       if (custom_print) {
         printf("2) Time %lu > htsim time %lu, unlocked_elem %d, just_running %d\n", lgs_interface->aq.top().time, lgs_interface->htsim_api->getGlobalTimeNs(), unlocked_elem, just_running);
       }
@@ -1092,7 +1125,7 @@ int start_lgs(std::string filename_goal, LogSimInterface &lgs) {
         printf("Times: \n");
         host = 0;
         for(uint i=0; i<p; ++i) {
-          btime_t maxo=*(std::max_element(nexto[i].begin(), nexto[i].end()));
+          btime_t maxo=std::max(*std::max_element(nexto[i].begin(), nexto[i].end()), merge_end[i]);
           //btime_t maxgr=*(std::max_element(nextgr[i].begin(), nextgr[i].end()));
           //btime_t maxgs=*(std::max_element(nextgs[i].begin(), nextgs[i].end()));
           //std::cout << "Host " << i <<": "<< std::max(std::max(maxgr,maxgs),maxo) << "\n";
@@ -1109,7 +1142,7 @@ int start_lgs(std::string filename_goal, LogSimInterface &lgs) {
       long long unsigned int max=0;
       int host=0;
       for(uint i=0; i<p; ++i) { // find maximum end time
-        btime_t maxo=*(std::max_element(nexto[i].begin(), nexto[i].end()));
+        btime_t maxo=std::max(*std::max_element(nexto[i].begin(), nexto[i].end()), merge_end[i]);
         //btime_t maxgr=*(std::max_element(nextgr[i].begin(), nextgr[i].end()));
         //btime_t maxgs=*(std::max_element(nextgs[i].begin(), nextgs[i].end()));
         //btime_t cur = std::max(std::max(maxgr,maxgs),maxo);

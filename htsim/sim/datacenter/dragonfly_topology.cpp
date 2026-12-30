@@ -8,6 +8,7 @@
 #include "dragonfly_switch.h"
 #include "main.h"
 #include "switch.h"
+#include "traffic_plan.h"
 
 // Use tokenize from connection matrix
 extern void tokenize(std::string const& str, const char delim, std::vector<std::string>& out);
@@ -401,11 +402,12 @@ linkspeed_bps DragonflyTopology::get_linkspeed() {
     return _link_speed_global;
 }
 
-void DragonflyTopology::initializeGraStaticGraphs(std::vector<GraStaticGraph::Dag> dags, bool share_progress) {
+void DragonflyTopology::initializeGraStaticGraphs(std::vector<GraStaticGraph::Dag> dags, bool share_progress,
+                                                  GraStaticGraph::Work work) {
     if (_group_agents.empty()) throw std::logic_error("GRA groups have not been constructed");
     if (_group_agents.front()->_static_graph)
         throw std::logic_error("GRA static graphs are already initialized");
-    auto result = GraStaticGraph::build(std::move(dags), _link_speed_global);
+    auto result = GraStaticGraph::build(std::move(dags), _link_speed_global, work);
     auto versions = std::make_shared<GraExecutionProgress::ConfirmationVersions>(result->componentCount());
     _shared_progress = share_progress;
     for (auto& agent : _group_agents) {
@@ -413,6 +415,35 @@ void DragonflyTopology::initializeGraStaticGraphs(std::vector<GraStaticGraph::Da
         agent->_execution_progress = share_progress && agent != _group_agents.front() ?
             _group_agents.front()->_execution_progress : std::make_shared<GraExecutionProgress>(result, versions);
     }
+}
+
+std::shared_ptr<MeasuredWork> DragonflyTopology::measureWork(double evidence) {
+    const auto work = std::make_shared<MeasuredWork>(_group_agents.front()->_static_graph, _link_speed_global, evidence);
+    for (auto& agent : _group_agents) agent->setMeasuredWork(work);
+    return work;
+}
+
+void DragonflyTopology::planTrafficOfStaticGraph() {
+    std::map<std::pair<uint32_t, uint32_t>, double> bytes;
+    for (const auto& [index, dag] : _group_agents.front()->staticGraph().dags())
+        for (const auto& node : dag.nodes) {
+            if (node.type != GraStaticGraph::Type::COMM || !node.work) continue;
+            const auto src = get_host_switch(node.src_nic), dst = get_host_switch(node.dst_nic);
+            if (src != dst) bytes[{src, dst}] += node.work;
+        }
+    std::vector<TrafficDemand> demands;
+    std::unordered_map<const BaseQueue*, size_t> links;
+    for (const auto& [pair, sum] : bytes) {
+        demands.push_back({sum, {}});
+        for (const auto& way : static_cast<DragonflySwitch*>(switches[pair.first])->linksTo(pair.second)) {
+            demands.back().ways.emplace_back();
+            for (const auto* link : way) demands.back().ways.back().push_back(links.emplace(link, links.size()).first->second);
+        }
+    }
+    auto shares = planTraffic(demands, links.size()); // all links between switches have one speed
+    _planned_shares.clear();
+    size_t next = 0;
+    for (const auto& [pair, sum] : bytes) _planned_shares.emplace(pair, std::move(shares[next++]));
 }
 
 void DragonflyTopology::reportHostProgress(uint32_t host, const GraProgressReport& report) {

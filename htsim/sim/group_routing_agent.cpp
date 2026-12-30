@@ -113,6 +113,28 @@ void GroupRoutingAgent::commit(Messagelet m, Corridor c, uint64_t bytes,
     routeDecided(m); // refresh after R changes; never count both R and a claim
 }
 
+void GroupRoutingAgent::assign(Messagelet flow, Assigned to) {
+    const auto [stored, added] = _assigned.emplace(flow, std::move(to));
+    if (!added) throw std::logic_error("GRA flow assigned twice");
+    for (const auto* link : stored->second.links) _assigned_to[link][flow] = &stored->second;
+}
+
+void GroupRoutingAgent::sent(Messagelet flow, uint64_t bytes) {
+    auto found = _assigned.find(flow);
+    if (found == _assigned.end() || bytes > found->second.bytes) throw std::logic_error("GRA assignment underflow");
+    found->second.bytes -= bytes;
+    if (found->second.bytes) return;
+    for (const auto* link : found->second.links) _assigned_to.at(link).erase(flow);
+    _assigned.erase(found);
+}
+
+const std::map<GroupRoutingAgent::Messagelet, const GroupRoutingAgent::Assigned*>&
+GroupRoutingAgent::assignedTo(const BaseQueue* link) const {
+    static const std::map<Messagelet, const Assigned*> none;
+    const auto found = _assigned_to.find(link);
+    return found == _assigned_to.end() ? none : found->second;
+}
+
 void GroupRoutingAgent::setDemandPolicy(std::unique_ptr<RoutingDemandPolicy> policy, double alpha) {
     if (!std::isfinite(alpha) || alpha < 0) throw std::invalid_argument("Invalid demand alpha");
     _demand_policy = std::move(policy);

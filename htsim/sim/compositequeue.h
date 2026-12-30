@@ -49,6 +49,9 @@ class CompositeQueue : public Queue {
     int num_pulls() const { return _num_pulls;}
     mem_b queuesize_high_watermark() const { return _queuesize_high_watermark;}
     virtual mem_b queuesize() const;
+    // With priority dequeue: headers and the data served before `arriving`, equal scores included. When
+    // it does not fit, every queued byte: whom a full queue trims may have nothing to do with scores.
+    virtual mem_b queuesizeFor(const Packet& arriving) const;
     virtual void setName(const string& name) {
         Logged::setName(name); 
         _nodename += name;

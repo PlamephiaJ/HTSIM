@@ -57,6 +57,15 @@ public:
     const Route* requestSending(UecSrc& src);
     // scheduling.nic_order "oldest_flow" (default false: round robin).
     static bool _oldest_flow_first;
+    // The score of the flow goes before its age: scheduling.nic_order "tail" and "deadline" (GRAPH, set by the
+    // messagelet runtime), "random" and "oldest_random" (known without it, so for every routing).
+    enum class Score { NONE, GRAPH, RANDOM, OLDEST_RANDOM };
+    static Score _score;
+    static bool _serial_ties; // "oldest_serial", "tail" and "deadline"
+    // scheduling.nic_ties "destination". Flows that tie are served by position: the bytes of those before it to the
+    // same host plus those it has sent, so flows to different hosts take turns.
+    static bool _ties_by_destination;
+    mem_b place(UecSrc& src); // where a flow that starts now begins
     void startSending(UecSrc& src, mem_b pkt_size, const Route* rt);
     void cantSend(UecSrc& src);
 
@@ -73,6 +82,9 @@ public:
     list<UecSrc*> _active_srcs;
 
 private:
+    struct Tie { long double score; uint32_t dst; mem_b end; };
+    std::vector<Tie> _started; // the flows that started at _started_at
+    simtime_picosec _started_at = 0;
     void sendControlPktNow();
     uint32_t sendOnFreePortNow(simtime_picosec endtime, const Route* rt);
     list<struct CtrlPacket> _control;
@@ -131,9 +143,14 @@ public:
         uint64_t queue = 0;   // sum of the flows already waiting when it asked
         uint32_t sends = 0, refused = 0; // turns used, and turns lost because the window had closed
     } nic_wait;
+    long double nicScore(); // MessageletRuntime::nicScore(), asked once
+    std::optional<long double> _nic_score;
+    mem_b _nic_begin = 0; // UecNIC::place()
+    mem_b nicPosition() const { return _nic_begin + static_cast<mem_b>(_highest_sent) * _mss; }
     // Write one CSV row per completed flow with its nic_wait. Off unless called.
     static void enableNicWaitLog(const std::string& path);
     simtime_picosec flowStartTime() const { return _flow_start_time; }
+    simtime_picosec firstSentTime() const { return _first_sent_time; } // of its first data packet
     struct NsccStats {
         mem_b inc_fair_bytes;
         mem_b inc_prop_bytes;
@@ -449,6 +466,7 @@ public:
     uint32_t             _srcaddr;
     simtime_picosec last_data_sent_time;
     simtime_picosec _flow_start_time = 0;
+    simtime_picosec _first_sent_time = 0;
 
 private:
     bool quick_adapt(bool is_loss, bool skip, simtime_picosec delay);

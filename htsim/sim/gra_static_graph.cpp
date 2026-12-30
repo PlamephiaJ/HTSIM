@@ -4,8 +4,11 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <queue>
+#include <set>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 namespace {
 uint64_t checkedAdd(uint64_t a, uint64_t b) {
@@ -23,17 +26,24 @@ uint64_t communicationCost(uint64_t bytes, uint64_t bps) {
 }
 
 using Branch = std::pair<uint64_t, uint64_t>; // join_id, branch_id
-struct Edge {
+} // namespace
+
+struct GraStaticGraph::Edge {
     size_t target;
     uint64_t cost;
     std::optional<Branch> join_entry;
 };
-struct Events { size_t start, finish, receive_start; };
-} // namespace
+struct GraStaticGraph::Expanded {
+    std::vector<Events> events; // by node index
+    std::vector<std::vector<Edge>> edges; // by event
+    std::vector<EventKey> event_keys;
+    std::vector<std::vector<size_t>> predecessors; // by node index
+    std::vector<size_t> order; // of the events, topological
+};
 
 std::shared_ptr<const GraStaticGraph> GraStaticGraph::build(
-    std::vector<Dag> dags, uint64_t bps) {
-    return std::shared_ptr<const GraStaticGraph>(new GraStaticGraph(std::move(dags), bps));
+    std::vector<Dag> dags, uint64_t bps, Work work) {
+    return std::shared_ptr<const GraStaticGraph>(new GraStaticGraph(std::move(dags), bps, work));
 }
 
 void GraStaticGraph::checkAcyclic(const Dag& dag) {
@@ -82,7 +92,108 @@ void GraStaticGraph::checkAcyclic(const Dag& dag) {
     if (done != events) throw std::invalid_argument("GRA event graph contains a dependency cycle");
 }
 
-GraStaticGraph::GraStaticGraph(std::vector<Dag> dags, uint64_t bps) {
+// slower: how many times as long the flow of every node takes, by node index; empty = 1.
+static uint64_t flowCost(const GraStaticGraph::Node& node, uint64_t bps, const std::vector<double>& slower, size_t index) {
+    const auto cost = communicationCost(node.work, bps);
+    return slower.empty() ? cost : static_cast<uint64_t>(cost * slower[index]);
+}
+
+GraStaticGraph::Expanded GraStaticGraph::expand(const Dag& dag, uint64_t bps, const std::vector<double>& slower,
+                                                JoinTable* join_table) {
+    const uint64_t dag_index = dag.dag_index;
+    const size_t count = dag.nodes.size();
+    const auto& dependencies = dag.dependencies;
+    Expanded result;
+    auto &events = result.events;
+    auto &edges = result.edges;
+    auto &event_keys = result.event_keys;
+    auto &predecessors = result.predecessors;
+    auto &order = result.order;
+    for (const auto& node : dag.nodes) {
+        const size_t node_index = events.size();
+        const size_t start = edges.size();
+        const size_t finish = start + 1;
+        const size_t receive = node.type == Type::COMM ? start + 2 : start;
+        edges.resize(start + (node.type == Type::COMM ? 3 : 2));
+        events.push_back({start, finish, receive});
+        event_keys.push_back({dag_index, node_index, Event::START});
+        event_keys.push_back({dag_index, node_index, Event::FINISH});
+        if (node.type == Type::COMM)
+            event_keys.push_back({dag_index, node_index, Event::RECEIVE_START});
+        const auto cost = node.type == Type::COMM ? flowCost(node, bps, slower, node_index) : node.work;
+        // Transfer starts at SEND issue, independently of RECV posting.
+        // Matched completion waits for both transfer and posted RECV:
+        // t_finish = max(t_send_start + cost, t_receive_start).
+        edges[start].push_back({finish, cost, std::nullopt});
+        if (node.type == Type::COMM)
+            edges[receive].push_back({finish, 0, std::nullopt});
+    }
+    const auto eventIndex = [&](size_t node, Event event) -> size_t {
+        if (node >= count) throw std::invalid_argument("Invalid GRA dependency node");
+        switch (event) {
+            case Event::START: return events[node].start;
+            case Event::FINISH: return events[node].finish;
+            case Event::RECEIVE_START:
+                if (dag.nodes[node].type == Type::COMM) return events[node].receive_start;
+                break;
+        }
+        throw std::invalid_argument("Invalid GRA dependency event");
+    };
+    for (const auto& task : dag.tasks) {
+        if (task.second.start_event == Event::FINISH)
+            throw std::invalid_argument("GRA task binding must identify a start event");
+        eventIndex(task.second.node_index, task.second.start_event);
+    }
+
+    // Joins belong to logical workload nodes, not lifecycle bookkeeping.
+    // Count distinct logical predecessors across both endpoint starts;
+    // multiple typed edges from one predecessor still form one branch.
+    predecessors.resize(count);
+    for (const auto& dep : dependencies) {
+        eventIndex(dep.predecessor, dep.release);
+        eventIndex(dep.successor, dep.target);
+        if (dep.target == Event::FINISH)
+            throw std::invalid_argument("GRA dependency must target a start event");
+        if (dep.predecessor != dep.successor)
+            predecessors[dep.successor].push_back(dep.predecessor);
+    }
+    std::vector<uint64_t> joins(count);
+    uint64_t next_join = 0;
+    for (size_t v = 0; v < count; ++v) {
+        auto& inputs = predecessors[v];
+        std::sort(inputs.begin(), inputs.end());
+        inputs.erase(std::unique(inputs.begin(), inputs.end()), inputs.end());
+        if (inputs.size() > 1) {
+            joins[v] = next_join++;
+            if (join_table) join_table->emplace(JoinKey{dag_index, joins[v]},
+                JoinRecord{dag_index, joins[v], inputs.size()});
+        }
+    }
+    for (const auto& dep : dependencies) {
+        std::optional<Branch> branch;
+        const auto& inputs = predecessors[dep.successor];
+        if (inputs.size() > 1 && dep.predecessor != dep.successor) {
+            branch = Branch{joins[dep.successor], std::lower_bound(inputs.begin(), inputs.end(),
+                dep.predecessor) - inputs.begin()};
+        }
+        edges[eventIndex(dep.predecessor, dep.release)].push_back(
+            {eventIndex(dep.successor, dep.target), 0, branch});
+    }
+
+    std::vector<size_t> pending(edges.size());
+    for (const auto& outgoing : edges)
+        for (const auto& edge : outgoing) ++pending[edge.target];
+    for (size_t v = 0; v < edges.size(); ++v)
+        if (!pending[v]) order.push_back(v);
+    for (size_t i = 0; i < order.size(); ++i)
+        for (const auto& edge : edges[order[i]])
+            if (--pending[edge.target] == 0) order.push_back(edge.target);
+    if (order.size() != edges.size())
+        throw std::invalid_argument("GRA event graph contains a dependency cycle");
+    return result;
+}
+
+GraStaticGraph::GraStaticGraph(std::vector<Dag> dags, uint64_t bps, Work work) : _bps(bps) {
     if (!bps) throw std::invalid_argument("GRA reference bandwidth must be positive");
     for (auto& dag : dags) {
         const uint64_t dag_index = dag.dag_index;
@@ -108,90 +219,11 @@ GraStaticGraph::GraStaticGraph(std::vector<Dag> dags, uint64_t bps) {
         // projection may contain cycles even when the expanded event DAG is valid.
         dag.dependencies = dependencies;
 
-        std::vector<Events> events;
-        std::vector<std::vector<Edge>> edges;
-        std::vector<EventKey> event_keys;
-        for (const auto& node : dag.nodes) {
-            const size_t node_index = events.size();
-            const size_t start = edges.size();
-            const size_t finish = start + 1;
-            const size_t receive = node.type == Type::COMM ? start + 2 : start;
-            edges.resize(start + (node.type == Type::COMM ? 3 : 2));
-            events.push_back({start, finish, receive});
-            event_keys.push_back({dag_index, node_index, Event::START});
-            event_keys.push_back({dag_index, node_index, Event::FINISH});
-            if (node.type == Type::COMM)
-                event_keys.push_back({dag_index, node_index, Event::RECEIVE_START});
-            const auto cost = node.type == Type::COMM ? communicationCost(node.work, bps) : node.work;
-            // Transfer starts at SEND issue, independently of RECV posting.
-            // Matched completion waits for both transfer and posted RECV:
-            // t_finish = max(t_send_start + cost, t_receive_start).
-            edges[start].push_back({finish, cost, std::nullopt});
-            if (node.type == Type::COMM)
-                edges[receive].push_back({finish, 0, std::nullopt});
-        }
-        const auto eventIndex = [&](size_t node, Event event) -> size_t {
-            if (node >= count) throw std::invalid_argument("Invalid GRA dependency node");
-            switch (event) {
-                case Event::START: return events[node].start;
-                case Event::FINISH: return events[node].finish;
-                case Event::RECEIVE_START:
-                    if (dag.nodes[node].type == Type::COMM) return events[node].receive_start;
-                    break;
-            }
-            throw std::invalid_argument("Invalid GRA dependency event");
-        };
-        for (const auto& task : dag.tasks) {
-            if (task.second.start_event == Event::FINISH)
-                throw std::invalid_argument("GRA task binding must identify a start event");
-            eventIndex(task.second.node_index, task.second.start_event);
-        }
-
-        // Joins belong to logical workload nodes, not lifecycle bookkeeping.
-        // Count distinct logical predecessors across both endpoint starts;
-        // multiple typed edges from one predecessor still form one branch.
-        std::vector<std::vector<size_t>> predecessors(count);
-        for (const auto& dep : dependencies) {
-            eventIndex(dep.predecessor, dep.release);
-            eventIndex(dep.successor, dep.target);
-            if (dep.target == Event::FINISH)
-                throw std::invalid_argument("GRA dependency must target a start event");
-            if (dep.predecessor != dep.successor)
-                predecessors[dep.successor].push_back(dep.predecessor);
-        }
-        std::vector<uint64_t> joins(count);
-        uint64_t next_join = 0;
-        for (size_t v = 0; v < count; ++v) {
-            auto& inputs = predecessors[v];
-            std::sort(inputs.begin(), inputs.end());
-            inputs.erase(std::unique(inputs.begin(), inputs.end()), inputs.end());
-            if (inputs.size() > 1) {
-                joins[v] = next_join++;
-                _joins.emplace(JoinKey{dag_index, joins[v]},
-                    JoinRecord{dag_index, joins[v], inputs.size()});
-            }
-        }
-        for (const auto& dep : dependencies) {
-            std::optional<Branch> branch;
-            const auto& inputs = predecessors[dep.successor];
-            if (inputs.size() > 1 && dep.predecessor != dep.successor) {
-                branch = Branch{joins[dep.successor], std::lower_bound(inputs.begin(), inputs.end(),
-                    dep.predecessor) - inputs.begin()};
-            }
-            edges[eventIndex(dep.predecessor, dep.release)].push_back(
-                {eventIndex(dep.successor, dep.target), 0, branch});
-        }
-
-        std::vector<size_t> pending(edges.size()), order;
-        for (const auto& outgoing : edges)
-            for (const auto& edge : outgoing) ++pending[edge.target];
-        for (size_t v = 0; v < edges.size(); ++v)
-            if (!pending[v]) order.push_back(v);
-        for (size_t i = 0; i < order.size(); ++i)
-            for (const auto& edge : edges[order[i]])
-                if (--pending[edge.target] == 0) order.push_back(edge.target);
-        if (order.size() != edges.size())
-            throw std::invalid_argument("GRA event graph contains a dependency cycle");
+        const auto expanded = expand(dag, bps, {}, &_joins);
+        const auto &events = expanded.events;
+        const auto &edges = expanded.edges;
+        const auto &event_keys = expanded.event_keys;
+        const auto &order = expanded.order;
 
         // Retain the already-built event relations for dynamic Frontier queries.
         // This includes roots and lifecycle edges; no static costs are recomputed.
@@ -256,9 +288,14 @@ GraStaticGraph::GraStaticGraph(std::vector<Dag> dags, uint64_t bps) {
                 records.push_back({dag_index, node.flow_id, entry.first.first,
                                    entry.first.second, entry.second});
         }
+        if (work == Work::NIC) workWithNics(dag, expanded, downstream, {}, _nic_work);
+        for (const auto& node : dag.nodes)
+            if (node.type == Type::COMM) _works_after.push_back(workAfter({dag_index, node.flow_id}, node.work));
         _dags.emplace(dag_index, std::move(dag));
     }
 
+    std::sort(_works_after.begin(), _works_after.end());
+    _works_after.erase(std::unique(_works_after.begin(), _works_after.end()), _works_after.end());
     for (size_t i = 0; i < _event_order.size(); ++i) _event_indices.emplace(_event_order[i], i);
     std::vector<size_t> parents(_event_order.size());
     std::iota(parents.begin(), parents.end(), size_t{0});
@@ -281,4 +318,146 @@ GraStaticGraph::GraStaticGraph(std::vector<Dag> dags, uint64_t bps) {
         if (component == unassigned) component = _component_count++;
         _event_components.push_back(component);
     }
+}
+
+// Lists the graph backwards from its end. Whenever a NIC is free, of the flows that could go the one with the longest
+// path before it goes first. Then flows between which the graph has no preference get one value: those of one NIC with
+// equal paths after them, if they go to different NICs and each receiver waits for flows of several senders. An early
+// arrival is of no use there, and only as ties can they take turns (scheduling.nic_ties). Flows to one receiver keep
+// their order, because the other senders must send the matching parts in the same order.
+void GraStaticGraph::workWithNics(const Dag& dag, const Expanded& expanded, const std::vector<uint64_t>& downstream,
+                                  const std::vector<double>& slower, DTable& result) const {
+    const auto &events = expanded.events;
+    const auto &edges = expanded.edges;
+    const auto &predecessors = expanded.predecessors;
+    const auto &order = expanded.order;
+    const size_t none = dag.nodes.size();
+    std::vector<uint64_t> before(edges.size()), after(edges.size());
+    std::vector<size_t> waits(edges.size()), flow_of(edges.size(), none), node_of(edges.size());
+    std::vector<std::vector<std::pair<size_t, uint64_t>>> inputs(edges.size());
+    for (const auto v : order) {
+        waits[v] = edges[v].size();
+        for (const auto& edge : edges[v]) {
+            before[edge.target] = std::max(before[edge.target], checkedAdd(before[v], edge.cost));
+            inputs[edge.target].push_back({v, edge.cost});
+        }
+    }
+    struct Flow { uint64_t before; uint64_t id; size_t node, sender, receiver; };
+    const auto first = [](const Flow& a, const Flow& b) {
+        return a.before != b.before ? a.before > b.before : a.id < b.id;
+    };
+    struct Nic { uint64_t free_at; std::set<Flow, decltype(first)> flows; };
+    std::vector<Nic> senders, receivers;
+    std::unordered_map<uint32_t, size_t> sender_of, receiver_of;
+    const auto nic = [&](auto& index, auto& nics, uint32_t number) {
+        const auto found = index.try_emplace(number, nics.size());
+        if (found.second) nics.push_back({0, std::set<Flow, decltype(first)>(first)});
+        return found.first->second;
+    };
+    std::vector<Flow> all(dag.nodes.size());
+    for (size_t v = 0; v < dag.nodes.size(); ++v) {
+        for (const auto event : {events[v].start, events[v].finish, events[v].receive_start}) node_of[event] = v;
+        if (dag.nodes[v].type != Type::COMM) continue;
+        flow_of[events[v].finish] = v;
+        all[v] = {std::max(before[events[v].start], before[events[v].receive_start]), dag.nodes[v].flow_id, v,
+                  nic(sender_of, senders, dag.nodes[v].src_nic), nic(receiver_of, receivers, dag.nodes[v].dst_nic)};
+    }
+
+    // (time from the end, false, event whose successors are all placed) or (time, true, flow whose NICs are free again).
+    using Item = std::tuple<uint64_t, bool, size_t>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> todo;
+    for (const auto v : order) if (!waits[v]) todo.push({0, false, v});
+    const auto place = [&](size_t event, uint64_t time) {
+        for (const auto& [input, cost] : inputs[event]) {
+            after[input] = std::max(after[input], checkedAdd(time, cost));
+            if (--waits[input] == 0) todo.push({after[input], false, input});
+        }
+    };
+    std::vector<Flow> could;
+    size_t placed = 0, flows = 0;
+    while (!todo.empty()) {
+        const auto now = std::get<0>(todo.top());
+        could.clear();
+        const auto consider = [&](const Flow& flow) {
+            if (senders[flow.sender].free_at <= now && receivers[flow.receiver].free_at <= now) could.push_back(flow);
+        };
+        while (!todo.empty() && std::get<0>(todo.top()) == now) {
+            const auto [time, nic_free, index] = todo.top();
+            todo.pop();
+            if (nic_free) {
+                for (const auto& flow : senders[all[index].sender].flows) consider(flow);
+                for (const auto& flow : receivers[all[index].receiver].flows) consider(flow);
+            } else if (const auto v = flow_of[index]; v != none) {
+                senders[all[v].sender].flows.insert(all[v]);
+                receivers[all[v].receiver].flows.insert(all[v]);
+                consider(all[v]);
+                ++flows;
+            } else {
+                place(index, now);
+            }
+        }
+        std::sort(could.begin(), could.end(), first);
+        for (const auto& flow : could) {
+            auto &sender = senders[flow.sender], &receiver = receivers[flow.receiver];
+            if (sender.free_at > now || receiver.free_at > now || !sender.flows.erase(flow)) continue; // a repeated one
+            receiver.flows.erase(flow);
+            const auto cost = flowCost(dag.nodes[flow.node], _bps, slower, flow.node);
+            result.emplace(FlowKey{dag.dag_index, flow.id}, now);
+            place(events[flow.node].finish, now);
+            ++placed;
+            if (!cost) continue;
+            sender.free_at = receiver.free_at = checkedAdd(now, cost);
+            todo.push({sender.free_at, true, flow.node});
+        }
+    }
+    if (placed != flows || std::any_of(waits.begin(), waits.end(), [](size_t n) { return n; }))
+        throw std::logic_error("GRA static graph could not be listed with one flow per NIC");
+
+    std::map<std::pair<uint32_t, uint64_t>, std::vector<size_t>> alike;
+    for (size_t v = 0; v < dag.nodes.size(); ++v)
+        if (const auto& node = dag.nodes[v]; node.type == Type::COMM)
+            alike[{node.src_nic, downstream[events[v].start] - flowCost(node, _bps, slower, v)}].push_back(v);
+    const auto joined = [&](size_t v) {
+        const auto& flow = dag.nodes[v];
+        for (const auto& edge : edges[events[v].finish])
+            for (const auto input : predecessors[node_of[edge.target]])
+                if (const auto& other = dag.nodes[input]; other.type == Type::COMM && other.dst_nic == flow.dst_nic &&
+                    other.src_nic != flow.src_nic) return true;
+        return false;
+    };
+    for (const auto& [key, group] : alike) {
+        std::set<uint32_t> targets;
+        for (const auto v : group) targets.insert(dag.nodes[v].dst_nic);
+        if (group.size() < 2 || targets.size() != group.size() || !std::all_of(group.begin(), group.end(), joined)) continue;
+        uint64_t most = 0;
+        for (const auto v : group) most = std::max(most, result.at({dag.dag_index, dag.nodes[v].flow_id}));
+        for (const auto v : group) result.at({dag.dag_index, dag.nodes[v].flow_id}) = most;
+    }
+}
+
+std::map<GraStaticGraph::FlowKey, uint64_t> GraStaticGraph::nicWork(const std::vector<double>& slower) const {
+    if (_dags.size() != 1) throw std::invalid_argument("Measured speeds support a single DAG");
+    const auto& dag = _dags.begin()->second;
+    if (slower.size() != dag.nodes.size()) throw std::invalid_argument("One slowdown per GRA node expected");
+    const auto expanded = expand(dag, _bps, slower, nullptr);
+    std::vector<uint64_t> downstream(expanded.edges.size());
+    for (auto it = expanded.order.rbegin(); it != expanded.order.rend(); ++it)
+        for (const auto& edge : expanded.edges[*it])
+            downstream[*it] = std::max(downstream[*it], checkedAdd(edge.cost, downstream[edge.target]));
+    DTable result;
+    workWithNics(dag, expanded, downstream, slower, result);
+    return result;
+}
+
+uint64_t GraStaticGraph::workAfter(FlowKey flow, uint64_t bytes) const {
+    if (!_nic_work.empty()) return _nic_work.at(flow);
+    return _d.at(flow) - communicationCost(bytes, _bps);
+}
+
+uint64_t GraStaticGraph::workAfterRank(FlowKey flow, uint64_t bytes) const {
+    const auto after = workAfter(flow, bytes);
+    const auto found = std::lower_bound(_works_after.begin(), _works_after.end(), after);
+    if (found == _works_after.end() || *found != after)
+        throw std::invalid_argument("Flow size differs from the GRA static graph");
+    return found - _works_after.begin();
 }

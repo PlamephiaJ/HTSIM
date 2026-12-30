@@ -365,7 +365,17 @@ int main(int argc, char** argv) {
             UecSrc::enableNicWaitLog(config.logging.nic_wait);
         if (!config.scheduling.priority_file.empty())
             DragonflySwitch::loadFlowScores(config.scheduling.priority_file);
-        UecNIC::_oldest_flow_first = config.scheduling.nic_order == "oldest_flow";
+        UecNIC::_oldest_flow_first = config.scheduling.nic_order != "round_robin";
+        if (config.scheduling.nic_order == "random") UecNIC::_score = UecNIC::Score::RANDOM;
+        if (config.scheduling.nic_order == "oldest_random") UecNIC::_score = UecNIC::Score::OLDEST_RANDOM;
+        UecNIC::_ties_by_destination = config.scheduling.nic_ties == "destination";
+        if ((config.scheduling.nic_order == "tail" && config.scheduling.priority_source == "static_graph") ||
+            ((config.scheduling.nic_order == "tail" || config.scheduling.nic_order == "deadline") &&
+             config.scheduling.strategyPriority()))
+            UecNIC::_score = UecNIC::Score::GRAPH;
+        UecNIC::_serial_ties = config.scheduling.nic_order == "oldest_serial" || config.scheduling.nic_order == "tail" ||
+            config.scheduling.nic_order == "deadline";
+        LogSimInterface::merge_off_lane = config.compute.merge_off_lane;
         if (config.scheduling.trim_victim == "least_urgent")
             CompositeQueue::setTrimVictim(CompositeQueue::TrimVictim::LEAST_URGENT);
         else if (config.scheduling.trim_victim == "random")

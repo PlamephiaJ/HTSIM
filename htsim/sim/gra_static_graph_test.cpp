@@ -93,6 +93,57 @@ void checkTables() {
     assert(comm_join->structureTable().at({0, 1})[0].join_id == 0);
 }
 
+// Work after a flow and its rank; transfers of 25 bytes cost 1 ns.
+void checkWorkAfter() {
+    auto graph = GraStaticGraph::build({{0, {
+        {Type::COMM, 1, 25, {3}}, {Type::COMM, 2, 25, {4}}, {Type::COMM, 3, 50, {5}},
+        {Type::COMM, 4, 25, {5}}, {Type::COMM, 5, 25, {5}}, {Type::COMP, 0, 7, {}},
+    }}}, 200000000000ULL);
+    for (const uint64_t flow : {1, 2}) assert(graph->workAfter({0, flow}, 25) == 8 && graph->workAfterRank({0, flow}, 25) == 1);
+    assert(graph->workAfter({0, 3}, 50) == 7 && graph->workAfterRank({0, 3}, 50) == 0);
+    rejects<std::invalid_argument>([&] { graph->workAfterRank({0, 1}, 500); });
+}
+
+// The same with one flow at a time per NIC; transfers of 25 bytes cost 1 ns.
+void checkWorkWithNics() {
+    const uint64_t bps = 200000000000ULL;
+    const auto comm = [](uint64_t id, uint64_t bytes, std::vector<size_t> next, uint32_t src, uint32_t dst) {
+        return GraStaticGraph::Node{Type::COMM, id, bytes, std::move(next), {}, {}, src, dst};
+    };
+    const auto work = [&](std::vector<GraStaticGraph::Node> nodes) {
+        const Dag dag{0, std::move(nodes)};
+        const auto graph = GraStaticGraph::build({dag}, bps, GraStaticGraph::Work::NIC);
+        assert(graph->dTable() == GraStaticGraph::build({dag}, bps)->dTable());
+        std::vector<uint64_t> result;
+        for (const auto& node : dag.nodes)
+            if (node.type == Type::COMM) result.push_back(graph->workAfter({0, node.flow_id}, node.work));
+        return result;
+    };
+    using V = std::vector<uint64_t>;
+    // Flow 1 lets NIC 1 send three flows, one after the other: 3 ns after it, not 1. Flow 5 lets NIC 9 send one.
+    assert((work({comm(1, 25, {1, 2, 3}, 0, 1), comm(2, 25, {}, 1, 2), comm(3, 25, {}, 1, 3), comm(4, 25, {}, 1, 4),
+                  comm(5, 25, {5}, 0, 9), comm(6, 25, {}, 9, 10)}) == V{3, 0, 1, 2, 1, 0}));
+    // A receiver takes one flow at a time too. The longer path before flow 2 puts it last in time, so first here.
+    assert((work({comm(1, 25, {}, 0, 5), comm(2, 25, {}, 1, 5), {Type::COMP, 0, 9, {1}}}) == V{1, 0}));
+    // Compute time counts, computing NICs or none; a flow without bytes occupies no NIC.
+    assert((work({comm(1, 25, {1}, 0, 1), {Type::COMP, 0, 7, {}}, comm(2, 0, {}, 2, 3), comm(3, 25, {}, 2, 3)}) == V{7, 0, 0}));
+    // All-to-all of three NICs before one step of each: the graph prefers none, so the flows of a NIC tie.
+    std::vector<GraStaticGraph::Node> all;
+    for (uint32_t s = 0; s < 3; ++s)
+        for (uint32_t d = 0; d < 3; ++d) if (s != d) all.push_back(comm(all.size() + 1, 25, {6 + size_t{d}}, s, d));
+    for (int i = 0; i < 3; ++i) all.push_back({Type::COMP, 0, 5, {}});
+    auto tied = work(all);
+    assert(tied[0] == tied[1] && tied[2] == tied[3] && tied[4] == tied[5]);
+    // Two senders with two parts each for one receiver: the parts keep an order, the same for both senders.
+    const auto parts = work({comm(1, 25, {4}, 0, 2), comm(2, 25, {5}, 0, 2), comm(3, 25, {4}, 1, 2), comm(4, 25, {5}, 1, 2),
+                             {Type::COMP, 0, 5, {}}, {Type::COMP, 0, 5, {}}});
+    assert(parts[0] != parts[1] && parts[2] != parts[3]);
+    // A receive that is posted late, and a dependency on the start of a flow.
+    const auto graph = GraStaticGraph::build({{0, {comm(1, 25, {}, 0, 1), comm(2, 25, {}, 2, 3), comm(3, 25, {}, 4, 5)},
+        {{0, 1, Event::FINISH, Event::RECEIVE_START}, {2, 1, Event::START, Event::START}}}}, bps, GraStaticGraph::Work::NIC);
+    assert(graph->workAfter({0, 1}, 25) == 0 && graph->workAfter({0, 2}, 25) == 0 && graph->workAfter({0, 3}, 25) == 0);
+}
+
 void checkInvalidGraphs() {
     const uint64_t max = std::numeric_limits<uint64_t>::max();
     rejects<std::invalid_argument>([] { GraStaticGraph::build({}, 0); });
@@ -489,6 +540,8 @@ void checkNativeStartup() {
 
 int main() {
     checkTables();
+    checkWorkAfter();
+    checkWorkWithNics();
     checkInvalidGraphs();
     checkGoalStartup();
     checkGoalDagPartition();

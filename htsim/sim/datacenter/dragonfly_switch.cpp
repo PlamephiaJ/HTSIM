@@ -1,5 +1,6 @@
 // -*- c-basic-offset: 4; indent-tabs-mode: nil -*-
 #include "dragonfly_switch.h"
+#include <algorithm>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -19,6 +20,7 @@ DragonflySwitch::RoutingStrategy DragonflySwitch::_routing_strategy = DragonflyS
 uint32_t DragonflySwitch::_routing_seed = 33;
 MessageletConfig DragonflySwitch::_entry_config;
 std::unordered_map<uint64_t, double> DragonflySwitch::_flow_scores;
+std::unordered_map<const BaseQueue*, mem_b> DragonflySwitch::_in_pipe;
 
 string ntoa(double n);
 string itoa(uint64_t n);
@@ -57,9 +59,13 @@ void DragonflySwitch::receivePacket(Packet& pkt) {
         _packets[&pkt] = true;
         const Route* next_hop = getNextHop(pkt, NULL);
         pkt.set_route(*next_hop);
+        if (_entry_config.routing.live_packets != "none" || _entry_config.routing.dag_ways != "none")
+            _in_pipe[static_cast<const BaseQueue*>(next_hop->at(0))] += pkt.size();
         _pipe->receivePacket(pkt);
     } else {
         _packets.erase(&pkt);
+        if (_entry_config.routing.live_packets != "none" || _entry_config.routing.dag_ways != "none")
+            _in_pipe.at(static_cast<const BaseQueue*>(pkt.route()->at(0))) -= pkt.size();
         pkt.sendOn();
     }
 }
@@ -366,6 +372,86 @@ DragonflySwitch::UgalDecision DragonflySwitch::globalUgalDecision(uint32_t src_s
     return egressUgalDecision(src_switch, dst_switch, global_queue, 1);
 }
 
+const std::vector<DragonflySwitch::Way>& DragonflySwitch::waysTo(uint32_t dst_switch) {
+    const auto found = _ways.find(dst_switch);
+    if (found != _ways.end()) return found->second;
+    const uint32_t group = _id / _a;
+    std::vector<Way> ways;
+    // Visit `stops` in order and then continue minimally, as get_next_switch_source() does.
+    auto add = [&](const std::vector<uint32_t>& stops) {
+        Way way{0, {}, 0, 0, {}};
+        uint32_t at = _id;
+        while (at != dst_switch) {
+            const uint32_t next = way.hops < stops.size() ? stops[way.hops] : get_next_switch_minimal(at, dst_switch);
+            way.delay += _topo->queues_switch_switch[at][next]->serviceCapacity(
+                _pipe->delay() + _topo->pipes_switch_switch[at][next]->delay()) / 8; // it returns bits
+            if (at / _a == group) way.queues.push_back(_topo->queues_switch_switch[at][next]);
+            else way.others.push_back(_topo->queues_switch_switch[at][next]); // out of reach
+            if (way.hops < 2) way.path_id |= next << (way.hops ? 0 : 16);
+            ++way.hops;
+            at = next;
+        }
+        for (const auto& other : ways) if (other.path_id == way.path_id) return; // the minimal way again
+        ways.push_back(std::move(way));
+    };
+    add({});
+    for (uint32_t egress = group * _a; egress < (group + 1) * _a; ++egress) {
+        if (dst_switch / _a == group) {
+            if (egress != _id && egress != dst_switch) add({egress});
+            continue;
+        }
+        for (uint32_t link = 0; link < _h; ++link) {
+            const uint32_t remote = _topo->get_target_switch(egress, link);
+            if (egress == _id) add({remote});
+            else add({egress, remote});
+        }
+    }
+    return _ways.emplace(dst_switch, std::move(ways)).first->second;
+}
+
+std::vector<std::vector<const BaseQueue*>> DragonflySwitch::linksTo(uint32_t dst_switch) {
+    std::vector<std::vector<const BaseQueue*>> result;
+    for (const auto& way : waysTo(dst_switch)) {
+        result.emplace_back(way.queues.begin(), way.queues.end());
+        result.back().insert(result.back().end(), way.others.begin(), way.others.end());
+    }
+    return result;
+}
+
+uint32_t DragonflySwitch::liveWay(uint32_t dst_switch, const Packet& packet, std::vector<uint64_t>* sent) {
+    const mem_b bytes = packet.size();
+    if (_id == dst_switch) return 0;
+    const bool multiply = _entry_config.routing.live_hops == "multiply";
+    const bool whole = _entry_config.routing.live_queue == "whole";
+    const auto& ways = waysTo(dst_switch);
+    const auto* shares = sent ? _topo->plannedShares(_id, dst_switch) : nullptr;
+    double total = bytes;
+    if (shares) {
+        sent->resize(ways.size());
+        for (const auto n : *sent) total += n;
+    }
+    const Way* best = nullptr;
+    mem_b best_cost = 0;
+    for (const auto& way : ways) {
+        mem_b fullest = 0;
+        for (const auto* queue : way.queues) {
+            const auto pipe = _in_pipe.find(queue);
+            fullest = std::max(fullest, (whole ? queue->queuesize() : queue->queuesizeFor(packet)) +
+                                            (pipe == _in_pipe.end() ? 0 : pipe->second));
+        }
+        // What the flow has sent here beyond its share waits somewhere on a busy way, in this group or another.
+        if (const size_t w = &way - ways.data(); shares)
+            fullest = std::max<mem_b>(fullest, (*sent)[w] - (*shares)[w] * total);
+        const mem_b cost = (multiply ? fullest * way.hops : fullest) + bytes * way.hops + way.delay;
+        if (!best || cost < best_cost) {
+            best = &way;
+            best_cost = cost;
+        }
+    }
+    if (shares) (*sent)[best - ways.data()] += bytes;
+    return best->path_id;
+}
+
 uint32_t DragonflySwitch::get_next_switch_ugal_g(Packet& pkt, uint32_t src_switch, uint32_t dst_switch) {
     const uint32_t group = _id / _a;
     // Only the source group chooses a global channel. Traffic within a group has none to
@@ -420,14 +506,100 @@ void DragonflySwitch::loadFlowScores(const std::string& path) {
     if (!in.eof() || _flow_scores.empty()) throw std::invalid_argument("Malformed flow scores " + path);
 }
 
-long double DragonflySwitch::diagnosticPriority(const MessageletInfo& info) {
+long double DragonflySwitch::diagnosticPriority(const MessageletInfo& info) const {
     const auto& source = _entry_config.scheduling.priority_source;
     if (source == "random") return randomPriority(info.key);
     if (source == "flow_start") return -static_cast<long double>(info.flow_start_ps);
+    if (source == "static_graph") {
+        if (const auto* measured = _topo->groupRoutingAgent(_id / _a).measuredWork()) {
+            // As below, but the length of the work itself: ranks of different versions could not be compared.
+            if (info.flow_start_ps >> 44) throw std::overflow_error("static_graph score out of range");
+            return static_cast<long double>(measured->level({info.key.dag_id, info.key.flow_id}) << 38) -
+                static_cast<long double>(info.flow_start_ps >> 6);
+        }
+        // Exact in the 64 bits of a long double: 2^26 different lengths of work, 17 s in steps of 64 ps.
+        const auto rank = _topo->groupRoutingAgent(_id / _a).staticGraph().workAfterRank(
+            {info.key.dag_id, info.key.flow_id}, info.meta.mlet_size);
+        if (rank >> 26 || info.flow_start_ps >> 44) throw std::overflow_error("static_graph score out of range");
+        return static_cast<long double>(rank << 38) - static_cast<long double>(info.flow_start_ps >> 6);
+    }
     const auto score = _flow_scores.find(info.key.flow_id);
     if (score == _flow_scores.end())
         throw std::invalid_argument("No score for flow " + std::to_string(info.key.flow_id));
     return score->second;
+}
+
+DragonflySwitch::Arrival DragonflySwitch::dagWay(uint32_t dst_switch, const UecDataPacket& packet, uint64_t bytes,
+                                                 const uint32_t* only) {
+    const bool size_only = _entry_config.routing.dag_ways == "size";
+    const auto& gra = _topo->groupRoutingAgent(_id / _a);
+    const long double score = packet.service_priority().value_or(-1e30L); // minus the deadline
+    Arrival best{std::numeric_limits<long double>::infinity(), nullptr};
+    for (const auto& way : waysTo(dst_switch)) {
+        if (only && way.path_id != *only) continue;
+        long double wait = 0;
+        for (auto* link : way.queues) {
+            const auto pipe = _in_pipe.find(link);
+            uint64_t ahead = (pipe == _in_pipe.end() ? 0 : pipe->second) +
+                (size_only ? link->queuesize() : link->queuesizeFor(packet));
+            for (const auto& [other, flow] : gra.assignedTo(link))
+                if (!(other == packet.messagelet()->key) && (size_only || flow->score >= score)) ahead += flow->bytes;
+            wait = std::max(wait, ahead * (long double)link->nsPerByte());
+        }
+        const long double time = eventlist().now() / 1000.0L + wait +
+            (bytes + way.hops * packet.size() + way.delay) * (long double)way.queues.front()->nsPerByte();
+        if (time < best.time) best = {time, &way};
+    }
+    if (!best.way) throw std::logic_error("No way to the destination switch");
+    return best;
+}
+
+void DragonflySwitch::routeByDeadline(UecDataPacket& packet) {
+    const auto& info = *packet.messagelet();
+    auto& gra = _topo->groupRoutingAgent(_id / _a);
+    const uint32_t dst_switch = _topo->get_host_switch(packet.dst());
+    auto found = _entry_routes.find(info.key);
+    if (found == _entry_routes.end()) {
+        const auto score = !_entry_config.scheduling.strategyPriority() ? std::optional<long double>(diagnosticPriority(info)) :
+            gra.servicePriority(info.key, packet.src(), packet.dst(), info.meta.mlet_size, eventlist().now() / 1000);
+        packet.set_service_priority(score);
+        NetworkRoute route;
+        if (dst_switch != _id) {
+            const auto* way = dagWay(dst_switch, packet, info.meta.mlet_size).way;
+            route.path_id = way->path_id;
+            gra.assign(info.key, {score.value_or(-1e30L), info.meta.mlet_size, way->queues});
+        }
+        if (auto* log = RtxDiagnosis::get())
+            log->routed(packet.flow_id(), info.key.flow_id, route.path_id,
+                dst_switch != _id && route.path_id != waysTo(dst_switch).front().path_id, score ? &*score : nullptr);
+        found = _entry_routes.emplace(info.key, EntryRoute{
+            std::move(route), info.meta, packet.src(), packet.dst(), packet.flow_id(), score}).first;
+    }
+    auto& cached = found->second;
+    if (!(cached.meta == info.meta) || cached.src != packet.src() || cached.dst != packet.dst() ||
+        cached.transport_flow_id != packet.flow_id())
+        throw std::logic_error("Inconsistent entry messagelet identity or metadata");
+    packet.set_service_priority(cached.service_priority);
+    packet.set_pathid(cached.route.path_id);
+    if (dst_switch == _id || packet.header_only() || packet.packet_type() == UecBasePacket::DATA_PROBE) return;
+    const uint64_t payload = packet.size() - UecSrc::_hdr_size;
+    if (!packet.retransmitted()) {
+        const uint64_t left = gra.unsent(info.key);
+        if (_entry_config.routing.dag_move && left < info.meta.mlet_size) {
+            const auto stay = dagWay(dst_switch, packet, left, &cached.route.path_id), to = dagWay(dst_switch, packet, left);
+            if (to.time < stay.time - packet.size() * (long double)to.way->queues.front()->nsPerByte()) {
+                gra.sent(info.key, left);
+                gra.assign(info.key, {cached.service_priority.value_or(-1e30L), left, to.way->queues});
+                cached.route.path_id = to.way->path_id;
+                packet.set_pathid(cached.route.path_id);
+            }
+        }
+        return gra.sent(info.key, payload);
+    }
+    packet.set_pathid(dagWay(dst_switch, packet, payload).way->path_id);
+    if (packet.pathid() != cached.route.path_id)
+        if (auto* log = RtxDiagnosis::get())
+            if (auto* flow = log->find(packet.flow_id())) ++flow->rerouted;
 }
 
 void DragonflySwitch::routeEntryPacket(Packet& packet) {
@@ -435,6 +607,7 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
     const auto& info = *data.messagelet();
     if (!info.meta.mlet_size || !info.meta.total_mlet || info.key.messagelet_idx >= info.meta.total_mlet)
         throw std::logic_error("Invalid entry messagelet metadata");
+    if (_entry_config.routing.dag_ways != "none") return routeByDeadline(data);
     auto& gra = _topo->groupRoutingAgent(_id / _a);
     gra.setTrace(_entry_config.logging.trace_decisions);
     gra.setEventTrace(_entry_config.logging.graEvents());
@@ -446,7 +619,9 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
                                                  _entry_config.routing.soft_claim.beta,
                                                  _entry_config.routing.valiant_candidates);
         NetworkRoute route;
-        if (_entry_decision) {
+        if (_entry_config.routing.liveAll()) {
+            route.path_id = liveWay(_topo->get_host_switch(packet.dst()), packet);
+        } else if (_entry_decision) {
             route = _entry_decision->decide({*_topo, packet.src(), packet.dst(), 0,
                 info.meta.mlet_size, info.meta.mlet_size, info.key.messagelet_idx, info.key});
         } else if (_id != _topo->get_host_switch(packet.dst())) {
@@ -485,7 +660,8 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
         // This executes inside getNextHop(), before the switch's delay pipe
         // can release this first packet into any egress queue. Subsequent
         // decisions therefore see its R even when Q is still zero.
-        if (corridor) gra.commit(info.key, *corridor, info.meta.mlet_size, packet.flow_id());
+        if (corridor && !_entry_config.routing.liveAll())
+            gra.commit(info.key, *corridor, info.meta.mlet_size, packet.flow_id());
         else gra.routeDecided(info.key);
         if (auto* log = RtxDiagnosis::get())
             log->routed(packet.flow_id(), info.key.flow_id, route.path_id,
@@ -499,22 +675,29 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
         found = _entry_routes.emplace(info.key, EntryRoute{
             std::move(route), info.meta, packet.src(), packet.dst(), packet.flow_id(), service_priority}).first;
     }
-    const auto& cached = found->second;
+    auto& cached = found->second;
+    if (const auto* measured = gra.measuredWork(); measured && cached.work_version != measured->version()) {
+        cached.service_priority = diagnosticPriority(info); // the packets of the flow already queued keep the old one
+        cached.work_version = measured->version();
+    }
     if (!(cached.meta == info.meta) || cached.src != packet.src() || cached.dst != packet.dst() ||
         cached.transport_flow_id != packet.flow_id())
         throw std::logic_error("Inconsistent entry messagelet identity or metadata");
-    const auto corridor = gra.corridorForRoute(packet.src(), packet.dst(), cached.route.path_id);
+    const bool live_all = _entry_config.routing.liveAll();
+    const auto corridor = live_all ? std::nullopt : gra.corridorForRoute(packet.src(), packet.dst(), cached.route.path_id);
     if (corridor && !packet.header_only() && data.packet_type() != UecBasePacket::DATA_PROBE)
         gra.bindPacketOnce(info.key, data.epsn(), packet.size() - UecSrc::_hdr_size);
     data.set_service_priority(cached.service_priority);
     packet.set_pathid(cached.route.path_id);
-    if (_entry_config.routing.reroute_retransmissions && data.retransmitted() && !packet.header_only()) {
+    if ((live_all || (_entry_config.routing.reroute_retransmissions && data.retransmitted())) && !packet.header_only()) {
         if (corridor) gra.releasePacket(packet.flow_id(), data.epsn());
         const uint64_t payload = packet.size() - UecSrc::_hdr_size;
-        const auto route = _entry_decision->decide({*_topo, packet.src(), packet.dst(), 0,
-            payload, payload, info.key.messagelet_idx, info.key});
-        packet.set_pathid(route.path_id);
-        if (route.path_id != cached.route.path_id)
+        const uint32_t path_id = _entry_config.routing.live(data.retransmitted()) ?
+            liveWay(_topo->get_host_switch(packet.dst()), packet, _entry_config.routing.traffic_plan ? &cached.bytes_by_way : nullptr) :
+            _entry_decision->decide({*_topo, packet.src(), packet.dst(), 0,
+                payload, payload, info.key.messagelet_idx, info.key}).path_id;
+        packet.set_pathid(path_id);
+        if (path_id != cached.route.path_id)
             if (auto* log = RtxDiagnosis::get())
                 if (auto* flow = log->find(packet.flow_id())) ++flow->rerouted;
     }

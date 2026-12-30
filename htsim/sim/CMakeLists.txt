@@ -138,6 +138,8 @@ set(SOURCE_FILES
     routing_priority.cpp
     online_fct_predictor.cpp
     gra_static_graph.cpp
+    traffic_plan.cpp
+    measured_work.cpp
     gra_execution_progress.cpp
     gra_goal_graph.cpp
     flow_routing_config.cpp
@@ -161,6 +163,14 @@ if (ENABLE_TESTS OR ENABLE_NETWORK_DECISION_TESTS)
     target_link_libraries(online_fct_predictor_test PRIVATE htsim_dc htsim htsim_dc htsim)
     add_test(NAME online_fct_predictor_test COMMAND online_fct_predictor_test)
     set_tests_properties(online_fct_predictor_test PROPERTIES TIMEOUT 30)
+    add_executable(traffic_plan_test traffic_plan_test.cpp)
+    target_link_libraries(traffic_plan_test PRIVATE htsim_dc htsim htsim_dc htsim)
+    add_test(NAME traffic_plan_test COMMAND traffic_plan_test)
+    set_tests_properties(traffic_plan_test PROPERTIES TIMEOUT 30)
+    add_executable(measured_work_test measured_work_test.cpp)
+    target_link_libraries(measured_work_test PRIVATE htsim_dc htsim htsim_dc htsim)
+    add_test(NAME measured_work_test COMMAND measured_work_test)
+    set_tests_properties(measured_work_test PROPERTIES TIMEOUT 30)
     add_executable(incremental_slack_test incremental_slack_test.cpp)
     target_link_libraries(incremental_slack_test PRIVATE htsim_dc htsim htsim_dc htsim)
     add_test(NAME incremental_slack_test COMMAND incremental_slack_test)
@@ -191,7 +201,7 @@ if (ENABLE_TESTS OR ENABLE_NETWORK_DECISION_TESTS)
     endforeach()
     add_test(NAME network_decision_transparent_test COMMAND network_decision_test transparent)
     set_tests_properties(network_decision_transparent_test PROPERTIES TIMEOUT 30)
-    foreach(ENTRY_TEST entry entry_admission priority_dequeue rtx_diagnosis)
+    foreach(ENTRY_TEST entry entry_admission priority_dequeue rtx_diagnosis live_ways dag_ways)
         add_test(NAME network_decision_${ENTRY_TEST}_test COMMAND network_decision_test ${ENTRY_TEST})
         set_tests_properties(network_decision_${ENTRY_TEST}_test PROPERTIES TIMEOUT 30)
     endforeach()

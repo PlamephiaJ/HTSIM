@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "measured_work.h"
 #include "messagelet_config.h"
 #include "flow_routing_config.h"
 #include "network_decision.h"
@@ -75,6 +76,9 @@ public:
     Granularity granularity(const UecSrc& source) const;
     uint32_t pathIdForMessagelet(const UecSrc& source, uint64_t messagelet_index);
     const MessageletInfo& messageletInfo(const UecSrc& source, uint64_t messagelet_index);
+    // Score of a flow at its sender NIC, see scheduling.nic_order. None for a flow outside the graph.
+    std::optional<long double> nicScore(const UecSrc& source);
+    static long double randomRank(uint64_t flow_id); // in [0, 1), from the routing seed
 
     void bindPacket(const UecSrc& source, uint64_t messagelet_index, uint64_t seqno, uint64_t payload_bytes);
     // Cancellation of pre-routing demand only; transport cancellation is owned
@@ -125,6 +129,7 @@ private:
     uint64_t _decision_index = 0;
     std::map<uint32_t, uint64_t> _rank_progress_versions;
     std::shared_ptr<OnlineFctPredictor> _fct_predictor;
+    std::shared_ptr<MeasuredWork> _measured_work; // scheduling.speed_evidence
 };
 
 #endif // MESSAGELET_RUNTIME_H

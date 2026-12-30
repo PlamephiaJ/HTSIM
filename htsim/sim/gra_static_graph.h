@@ -25,7 +25,12 @@ public:
         std::vector<size_t> successors; // shorthand for FINISH -> START dependencies
         std::optional<uint64_t> collective_id = std::nullopt; // workload metadata only
         std::optional<uint64_t> comm_position = std::nullopt;
+        uint32_t src_nic = 0, dst_nic = 0; // COMM: any number per NIC, read only by Work::NIC
     };
+    // What workAfter() of a flow means. PATH: the longest path after it, as if a NIC could send any number of flows
+    // at once. NIC: when the flow would end, counted from the end of the graph, if every NIC sent one flow and
+    // received one flow at a time and the network between them were free (see workWithNics()).
+    enum class Work { PATH, NIC };
     struct Dependency {
         size_t predecessor, successor;
         Event release = Event::FINISH;
@@ -83,7 +88,7 @@ public:
     // reference_bandwidth_bps uses the topology's bits/s unit. Conversion to
     // ceil(bytes * 8 * 10^9 / bps) is exact, including fractional Byte/s.
     static std::shared_ptr<const GraStaticGraph> build(
-        std::vector<Dag> dags, uint64_t reference_bandwidth_bps);
+        std::vector<Dag> dags, uint64_t reference_bandwidth_bps, Work work = Work::PATH);
     // The same rejection of cyclic event graphs and invalid dependency events as build(),
     // without building or keeping any table.
     static void checkAcyclic(const Dag& dag);
@@ -92,6 +97,12 @@ public:
     const DTable& dTable() const { return _d; }
     const StructureTable& structureTable() const { return _structure; }
     const JoinTable& joinTable() const { return _joins; }
+    // With Work::PATH the D of a flow without the flow itself. The rank is among all different values (0: least).
+    uint64_t workAfter(FlowKey flow, uint64_t bytes) const;
+    uint64_t workAfterRank(FlowKey flow, uint64_t bytes) const;
+    // workAfter() of all flows with Work::NIC when the flow of node v takes slower[v] times its nominal duration.
+    // Takes as long as build() with Work::NIC. A single DAG only.
+    DTable nicWork(const std::vector<double>& slower) const;
     const EventPredecessors& eventPredecessors() const { return _event_predecessors; }
     const std::vector<EventKey>& eventOrder() const { return _event_order; }
     const std::vector<EventArc>& eventArcs() const { return _event_arcs; }
@@ -101,9 +112,17 @@ public:
     size_t componentCount() const { return _component_count; }
 
 private:
-    GraStaticGraph(std::vector<Dag> dags, uint64_t reference_bandwidth_bps);
+    GraStaticGraph(std::vector<Dag> dags, uint64_t reference_bandwidth_bps, Work work);
+    struct Edge;
+    struct Events { size_t start, finish, receive_start; };
+    struct Expanded; // the events of a DAG and what connects them
+    static Expanded expand(const Dag& dag, uint64_t bps, const std::vector<double>& slower, JoinTable* join_table);
+    void workWithNics(const Dag& dag, const Expanded& expanded, const std::vector<uint64_t>& downstream,
+                      const std::vector<double>& slower, DTable& result) const;
     std::map<uint64_t, Dag> _dags;
-    DTable _d;
+    uint64_t _bps;
+    DTable _d, _nic_work; // _nic_work: workAfter() with Work::NIC, else empty
+    std::vector<uint64_t> _works_after; // the different values of workAfter(), ascending
     StructureTable _structure;
     JoinTable _joins;
     EventPredecessors _event_predecessors;
