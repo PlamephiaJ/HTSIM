@@ -418,13 +418,14 @@ std::vector<std::vector<const BaseQueue*>> DragonflySwitch::linksTo(uint32_t dst
     return result;
 }
 
-uint32_t DragonflySwitch::liveWay(uint32_t dst_switch, const Packet& packet, std::vector<uint64_t>* sent) {
+uint32_t DragonflySwitch::liveWay(uint32_t dst_switch, const Packet& packet, bool planned) {
     const mem_b bytes = packet.size();
     if (_id == dst_switch) return 0;
     const bool multiply = _entry_config.routing.live_hops == "multiply";
     const bool whole = _entry_config.routing.live_queue == "whole";
     const auto& ways = waysTo(dst_switch);
-    const auto* shares = sent ? _topo->plannedShares(_id, dst_switch) : nullptr;
+    const auto* shares = planned ? _topo->plannedShares(_id, dst_switch) : nullptr;
+    auto* sent = shares ? &_sent_by_way[dst_switch] : nullptr;
     double total = bytes;
     if (shares) {
         sent->resize(ways.size());
@@ -439,7 +440,7 @@ uint32_t DragonflySwitch::liveWay(uint32_t dst_switch, const Packet& packet, std
             fullest = std::max(fullest, (whole ? queue->queuesize() : queue->queuesizeFor(packet)) +
                                             (pipe == _in_pipe.end() ? 0 : pipe->second));
         }
-        // What the flow has sent here beyond its share waits somewhere on a busy way, in this group or another.
+        // What was sent here beyond the share waits somewhere on a busy way, in this group or another.
         if (const size_t w = &way - ways.data(); shares)
             fullest = std::max<mem_b>(fullest, (*sent)[w] - (*shares)[w] * total);
         const mem_b cost = (multiply ? fullest * way.hops : fullest) + bytes * way.hops + way.delay;
@@ -693,7 +694,7 @@ void DragonflySwitch::routeEntryPacket(Packet& packet) {
         if (corridor) gra.releasePacket(packet.flow_id(), data.epsn());
         const uint64_t payload = packet.size() - UecSrc::_hdr_size;
         const uint32_t path_id = _entry_config.routing.live(data.retransmitted()) ?
-            liveWay(_topo->get_host_switch(packet.dst()), packet, _entry_config.routing.traffic_plan ? &cached.bytes_by_way : nullptr) :
+            liveWay(_topo->get_host_switch(packet.dst()), packet, _entry_config.routing.traffic_plan) :
             _entry_decision->decide({*_topo, packet.src(), packet.dst(), 0,
                 payload, payload, info.key.messagelet_idx, info.key}).path_id;
         packet.set_pathid(path_id);

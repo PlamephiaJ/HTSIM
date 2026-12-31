@@ -1120,6 +1120,42 @@ void checkLiveWays() {
         through_eight.push_back(eight);
     }
     assert(through_eight[1] * 3 < through_eight[0]);
+    // The account is one for all flows between two switches, whatever their hosts: 20 flows of 10 packets keep to the plan
+    // like one of 200. Alone, 10 packets never outweigh the longer delay of a detour, so all would go the minimal way.
+    // A second destination in between, SW5, has its own account.
+    {
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        using G = GraStaticGraph;
+        const uint64_t many = 20, packets = 10, id = 2000000;
+        std::vector<G::Node> nodes;
+        for (uint64_t f = 0; f < many; ++f) {
+            nodes.push_back({G::Type::COMM, id + 2 * f, packets * 4096, {}, {}, {}, uint32_t(4 + f % 4), uint32_t(12 + f / 4 % 4)});
+            nodes.push_back({G::Type::COMM, id + 2 * f + 1, packets * 4096, {}, {}, {}, uint32_t(4 + f % 4), 20});
+        }
+        topology.initializeGraStaticGraphs({{0, nodes}});
+        topology.planTrafficOfStaticGraph();
+        std::map<uint32_t, std::map<const BaseQueue*, uint64_t>> first; // by destination switch and first queue of the way
+        for (const auto& n : nodes) {
+            flows.push_back(std::make_unique<PacketFlow>(nullptr));
+            for (uint64_t seq = 0; seq < packets; ++seq) {
+                Route empty;
+                auto* p = UecDataPacket::newpkt(*flows.back(), empty, seq, 4160, UecDataPacket::DATA_PULL, 0, n.dst_nic);
+                p->set_src(n.src_nic);
+                p->set_messagelet({{0, n.flow_id, 0}, {packets * 4096, 1}});
+                const Route* hop = static_cast<DragonflySwitch*>(topology.switches[1])->getNextHop(*p, nullptr);
+                ++first[n.dst_nic / 4][static_cast<const BaseQueue*>(hop->at(0))];
+                p->free();
+            }
+        }
+        for (const uint32_t to : {3, 5}) {
+            const auto links = static_cast<DragonflySwitch*>(topology.switches[1])->linksTo(to);
+            std::map<const BaseQueue*, double> planned;
+            for (size_t w = 0; w < links.size(); ++w) planned[links[w].front()] += topology.plannedShares(1, to)->at(w) * many * packets;
+            assert(planned.size() == 3);
+            for (const auto& [queue, count] : planned) assert(std::abs(double(first[to][queue]) - count) <= 2 * 12); // two ways may start alike
+        }
+    }
     const auto invalid = [&](auto change) {
         auto changed = config;
         change(changed);

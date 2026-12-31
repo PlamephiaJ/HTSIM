@@ -73,8 +73,9 @@ struct MessageletConfig {
         // anyway, counting them keeps it from pushing into a long queue.
         std::string live_queue = "ahead";
         // Follow a plan made from the computation graph and the placement (traffic_plan.h): the share of each way that
-        // spreads the bytes of the whole workload over the network. The bytes that a flow has sent on a way beyond its
-        // share count as waiting there. That stands for the links of other groups, whose queues are never read.
+        // spreads the bytes of the whole workload over the network. The bytes that all flows from one switch to
+        // another have sent on a way beyond its share count as waiting there. That stands for the links of other groups,
+        // whose queues are never read.
         bool traffic_plan = false;
         bool liveAll() const { return live_packets == "all"; }
         bool live(bool retransmitted) const {

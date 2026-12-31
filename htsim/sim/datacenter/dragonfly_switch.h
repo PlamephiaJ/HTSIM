@@ -77,9 +77,9 @@ public:
     // group, through every third switch. F = max over the way's queues in this group of the bytes that
     // matter to this packet (BaseQueue::queuesizeFor) and those in the delay pipe of the queue's switch: a full
     // queue anywhere trims, however short the others are. Queues of other groups are not read.
-    // routing.live_queue "whole": F counts all bytes. sent (routing.traffic_plan): what the flow has sent on each way so
-    // far; F is at least what exceeds the share of the way. The packet is added to its way.
-    uint32_t liveWay(uint32_t dst_switch, const Packet& packet, std::vector<uint64_t>* sent = nullptr);
+    // routing.live_queue "whole": F counts all bytes. planned (routing.traffic_plan): F is at least what this switch has
+    // sent to dst_switch on the way beyond its share. The packet is added to its way.
+    uint32_t liveWay(uint32_t dst_switch, const Packet& packet, bool planned = false);
 
     static void set_config(RoutingStrategy routing_strategy,
                            bool trim_disable,
@@ -114,6 +114,10 @@ private:
     struct Way { uint32_t path_id; std::vector<BaseQueue*> queues; uint32_t hops; mem_b delay; std::vector<const BaseQueue*> others; };
     std::unordered_map<uint32_t, std::vector<Way>> _ways; // by destination switch, the minimal way first
     const std::vector<Way>& waysTo(uint32_t dst_switch);
+    // routing.traffic_plan: bytes sent so far, resent ones again, by destination switch and in the order of waysTo(). One
+    // account for all flows, as the plan is for all of them: with one per flow, each flow may exceed a share by as much
+    // as a queue holds, always on the same ways, and that adds up without limit.
+    std::unordered_map<uint32_t, std::vector<uint64_t>> _sent_by_way;
     // routing.dag_ways: the way on which `bytes` more bytes of the packet's flow arrive first, and when that is
     // in ns; `only`: that of this path label.
     struct Arrival { long double time; const Way* way; };
@@ -155,7 +159,6 @@ private:
         uint64_t transport_flow_id;
         std::optional<long double> service_priority;
         uint64_t work_version = 0; // of the MeasuredWork behind service_priority
-        std::vector<uint64_t> bytes_by_way = {}; // routing.traffic_plan: sent so far, in the order of waysTo()
     };
     std::map<MessageletKey, EntryRoute> _entry_routes;
     static std::unordered_map<uint64_t, double> _flow_scores;
