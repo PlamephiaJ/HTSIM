@@ -77,6 +77,13 @@ struct MessageletConfig {
         // another have sent on a way beyond its share count as waiting there. That stands for the links of other groups,
         // whose queues are never read.
         bool traffic_plan = false;
+        // What the plan is for, see TrafficPlanner. "job": everything that the static graph sends, once before the start.
+        // "sending": what is being sent now, from the execution progress, again whenever a stretch of communication
+        // begins or ends. "phase": a control without execution progress, one plan before the start for every stretch.
+        std::string plan_scope = "job";
+        // Not a setting of the scheme but a property of the simulated GRA: how long it takes to make a plan while the
+        // job runs. Packets follow the last plan until then. "sending" only.
+        double plan_delay_us = 0;
         bool liveAll() const { return live_packets == "all"; }
         bool live(bool retransmitted) const {
             return liveAll() || (retransmitted && live_packets == "retransmissions");
@@ -120,9 +127,9 @@ struct MessageletConfig {
         // listed backwards with one flow at a time per sender and receiver, so a NIC with many flows counts as busy
         // for all of them; flows that the graph leaves equal tie. Needs static_graph.
         std::string static_work = "path";
-        // Execution progress in the "static_graph" order of the switches: kinds of communication that were measured to be
-        // slower than the fastest one by more than this part (0.4 = 40%) have that much more work left. 0: the static
-        // graph alone. The GRA knows the progress; the sender NICs (nic_order "tail") keep the static order.
+        // Execution progress in the "static_graph" order of the switches: a kind of communication counts for as long as it
+        // was measured to take, relative to the fastest one. Updated when that has changed by more than this part for some
+        // kind (0.4 = 40%). 0: the static graph alone. The GRA knows the progress; the sender NICs (nic_order "tail") keep the static order.
         // Needs static_work "nic". See MeasuredWork.
         double speed_evidence = 0;
         std::string priority_file;

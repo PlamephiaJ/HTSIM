@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -418,18 +419,35 @@ std::vector<std::vector<const BaseQueue*>> DragonflySwitch::linksTo(uint32_t dst
     return result;
 }
 
+uint64_t DragonflySwitch::Account::total() const { return std::accumulate(sent.begin(), sent.end(), uint64_t{0}); }
+
+void DragonflySwitch::Account::follow(const std::shared_ptr<const std::vector<double>>& next) {
+    sent.resize(next->size());
+    beyond.resize(next->size());
+    if (shares) {
+        const double bytes = total();
+        for (size_t w = 0; w < sent.size(); ++w) beyond[w] += sent[w] - (*shares)[w] * bytes;
+        std::fill(sent.begin(), sent.end(), 0);
+    }
+    shares = next;
+}
+
 uint32_t DragonflySwitch::liveWay(uint32_t dst_switch, const Packet& packet, bool planned) {
     const mem_b bytes = packet.size();
     if (_id == dst_switch) return 0;
     const bool multiply = _entry_config.routing.live_hops == "multiply";
     const bool whole = _entry_config.routing.live_queue == "whole";
     const auto& ways = waysTo(dst_switch);
-    const auto* shares = planned ? _topo->plannedShares(_id, dst_switch) : nullptr;
-    auto* sent = shares ? &_sent_by_way[dst_switch] : nullptr;
+    Account* account = nullptr;
     double total = bytes;
-    if (shares) {
-        sent->resize(ways.size());
-        for (const auto n : *sent) total += n;
+    if (auto* planner = planned ? _topo->trafficPlanner() : nullptr) {
+        const auto& key = static_cast<const UecDataPacket&>(packet).messagelet()->key;
+        const GraStaticGraph::FlowKey flow{key.dag_id, key.flow_id};
+        if (const auto* shares = planner->shares({_id, dst_switch}, &flow)) {
+            account = &_accounts[dst_switch];
+            if (account->shares != *shares) account->follow(*shares);
+            total += account->total();
+        }
     }
     const Way* best = nullptr;
     mem_b best_cost = 0;
@@ -441,15 +459,15 @@ uint32_t DragonflySwitch::liveWay(uint32_t dst_switch, const Packet& packet, boo
                                             (pipe == _in_pipe.end() ? 0 : pipe->second));
         }
         // What was sent here beyond the share waits somewhere on a busy way, in this group or another.
-        if (const size_t w = &way - ways.data(); shares)
-            fullest = std::max<mem_b>(fullest, (*sent)[w] - (*shares)[w] * total);
+        if (const size_t w = &way - ways.data(); account)
+            fullest = std::max<mem_b>(fullest, account->sent[w] - (*account->shares)[w] * total + account->beyond[w]);
         const mem_b cost = (multiply ? fullest * way.hops : fullest) + bytes * way.hops + way.delay;
         if (!best || cost < best_cost) {
             best = &way;
             best_cost = cost;
         }
     }
-    if (shares) (*sent)[best - ways.data()] += bytes;
+    if (account) account->sent[best - ways.data()] += bytes;
     return best->path_id;
 }
 

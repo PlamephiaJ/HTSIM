@@ -16,8 +16,9 @@ struct FlowRoutingConfig {
         uint64_t bytes;
         std::string label;
         std::optional<uint32_t> recv_task_id = std::nullopt;
-        std::optional<uint64_t> collective_id = std::nullopt;
+        std::optional<uint64_t> collective_id = std::nullopt; // the same in every iteration
         std::optional<uint64_t> comm_position = std::nullopt;
+        std::optional<uint64_t> collective_instance_id = std::nullopt; // one collective of one iteration
     };
     std::map<std::pair<uint32_t, uint32_t>, Entry> sends;
     std::optional<uint64_t> dag_id = std::nullopt;

@@ -69,7 +69,8 @@ GraGoalGraph buildGraGoalGraph(const Parser& parser, uint64_t dag_index,
             result.dag.nodes.push_back({GraStaticGraph::Type::COMM, entry.flow_id, node.Size, {},
                                         entry.collective_id, entry.comm_position,
                                         host ? host(entry.src, node.Nic) : entry.src,
-                                        host ? host(entry.dst, node.Nic) : entry.dst});
+                                        host ? host(entry.dst, node.Nic) : entry.dst,
+                                        entry.collective_instance_id});
             result.identities.sends.emplace(task, std::move(entry));
         }
     }

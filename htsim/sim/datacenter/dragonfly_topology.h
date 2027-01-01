@@ -19,6 +19,7 @@
 #include "randomqueue.h"
 #include "switch.h"
 #include "topology.h"
+#include "traffic_planner.h"
 
 // Dragonfly parameters
 //  p = number of hosts per switch
@@ -68,14 +69,16 @@ public:
     void initializeGraStaticGraphs(std::vector<GraStaticGraph::Dag> dags, bool share_progress = false,
                                    GraStaticGraph::Work work = GraStaticGraph::Work::PATH);
     void enablePriorityDequeue();
-    // routing.traffic_plan: spreads the bytes of the static graph over the network. shares: of the ways from one switch
-    // to another, in the order of DragonflySwitch::waysTo(); nullptr without a plan or without traffic between them.
-    void planTrafficOfStaticGraph();
+    // routing.traffic_plan: spreads the bytes of the static graph over the network, see TrafficPlanner; null when off.
+    void planTrafficOfStaticGraph(TrafficPlanner::Scope scope = TrafficPlanner::Scope::JOB, simtime_picosec delay = 0);
+    TrafficPlanner* trafficPlanner() const { return _traffic_planner.get(); }
     // scheduling.speed_evidence: shared by the GRAs of all groups; the caller reports the flows that end.
     std::shared_ptr<MeasuredWork> measureWork(double evidence);
+    // Of the ways from one switch to another, in the order of DragonflySwitch::waysTo(); nullptr without a plan or without
+    // traffic between them.
     const std::vector<double>* plannedShares(uint32_t src_switch, uint32_t dst_switch) const {
-        const auto found = _planned_shares.find({src_switch, dst_switch});
-        return found == _planned_shares.end() ? nullptr : &found->second;
+        const auto* shares = _traffic_planner ? _traffic_planner->shares({src_switch, dst_switch}) : nullptr;
+        return shares ? shares->get() : nullptr;
     }
     void reportHostProgress(uint32_t host, const GraProgressReport& report);
     uint32_t get_p() { return _p; }
@@ -105,7 +108,7 @@ public:
 private:
     std::vector<std::unique_ptr<GroupRoutingAgent>> _group_agents;
     bool _shared_progress = false;
-    std::map<std::pair<uint32_t, uint32_t>, std::vector<double>> _planned_shares;
+    std::unique_ptr<TrafficPlanner> _traffic_planner;
     void init_group_agents();
     uint32_t _p, _a, _h;
     mem_b _queue_size;

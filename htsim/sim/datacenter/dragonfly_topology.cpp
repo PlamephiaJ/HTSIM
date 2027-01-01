@@ -8,7 +8,6 @@
 #include "dragonfly_switch.h"
 #include "main.h"
 #include "switch.h"
-#include "traffic_plan.h"
 
 // Use tokenize from connection matrix
 extern void tokenize(std::string const& str, const char delim, std::vector<std::string>& out);
@@ -423,27 +422,15 @@ std::shared_ptr<MeasuredWork> DragonflyTopology::measureWork(double evidence) {
     return work;
 }
 
-void DragonflyTopology::planTrafficOfStaticGraph() {
-    std::map<std::pair<uint32_t, uint32_t>, double> bytes;
-    for (const auto& [index, dag] : _group_agents.front()->staticGraph().dags())
-        for (const auto& node : dag.nodes) {
-            if (node.type != GraStaticGraph::Type::COMM || !node.work) continue;
-            const auto src = get_host_switch(node.src_nic), dst = get_host_switch(node.dst_nic);
-            if (src != dst) bytes[{src, dst}] += node.work;
-        }
-    std::vector<TrafficDemand> demands;
-    std::unordered_map<const BaseQueue*, size_t> links;
-    for (const auto& [pair, sum] : bytes) {
-        demands.push_back({sum, {}});
-        for (const auto& way : static_cast<DragonflySwitch*>(switches[pair.first])->linksTo(pair.second)) {
-            demands.back().ways.emplace_back();
-            for (const auto* link : way) demands.back().ways.back().push_back(links.emplace(link, links.size()).first->second);
-        }
-    }
-    auto shares = planTraffic(demands, links.size()); // all links between switches have one speed
-    _planned_shares.clear();
-    size_t next = 0;
-    for (const auto& [pair, sum] : bytes) _planned_shares.emplace(pair, std::move(shares[next++]));
+void DragonflyTopology::planTrafficOfStaticGraph(TrafficPlanner::Scope scope, simtime_picosec delay) {
+    _traffic_planner = std::make_unique<TrafficPlanner>(
+        _group_agents.front()->_static_graph, [this](uint32_t nic) { return get_host_switch(nic); },
+        [this](const TrafficPlanner::Pair& pair) {
+            TrafficPlanner::Ways ways;
+            for (const auto& way : static_cast<DragonflySwitch*>(switches[pair.first])->linksTo(pair.second))
+                ways.emplace_back(way.begin(), way.end());
+            return ways;
+        }, scope, delay, *_event_list);
 }
 
 void DragonflyTopology::reportHostProgress(uint32_t host, const GraProgressReport& report) {

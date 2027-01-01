@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <tuple>
@@ -23,9 +24,10 @@ public:
         uint64_t flow_id; // used only by COMM
         uint64_t work; // COMM: payload bytes; COMP: estimated nanoseconds
         std::vector<size_t> successors; // shorthand for FINISH -> START dependencies
-        std::optional<uint64_t> collective_id = std::nullopt; // workload metadata only
+        std::optional<uint64_t> collective_id = std::nullopt; // workload metadata only; the same in every iteration
         std::optional<uint64_t> comm_position = std::nullopt;
         uint32_t src_nic = 0, dst_nic = 0; // COMM: any number per NIC, read only by Work::NIC
+        std::optional<uint64_t> collective_instance_id = std::nullopt; // one collective of one iteration, read only by stretches()
     };
     // What workAfter() of a flow means. PATH: the longest path after it, as if a NIC could send any number of flows
     // at once. NIC: when the flow would end, counted from the end of the graph, if every NIC sent one flow and
@@ -103,6 +105,17 @@ public:
     // workAfter() of all flows with Work::NIC when the flow of node v takes slower[v] times its nominal duration.
     // Takes as long as build() with Work::NIC. A single DAG only.
     DTable nicWork(const std::vector<double>& slower) const;
+    // The kind of communication of every COMM node: all collectives that connect the same (sender, receiver) pairs are
+    // one kind, like the gradient ring of one pipeline stage. Needs collective_id metadata.
+    static constexpr size_t none = std::numeric_limits<size_t>::max(); // of COMP nodes
+    static std::vector<size_t> kinds(const Dag& dag);
+    // Cuts the communication of every kind into stretches: what it sends without having to wait for another kind in
+    // between, whole collectives only (of one iteration, hence collective_instance_id metadata). By node, like kinds(),
+    // numbered from 0. A single DAG only.
+    std::vector<size_t> stretches(const std::vector<size_t>& kinds) const;
+    // Which stretches the graph does not keep apart: result[s][t] is false if every flow of one waits for every flow of
+    // the other. Visits the whole graph for every 512 stretches or last flows.
+    std::vector<std::vector<bool>> together(const std::vector<size_t>& stretches) const;
     const EventPredecessors& eventPredecessors() const { return _event_predecessors; }
     const std::vector<EventKey>& eventOrder() const { return _event_order; }
     const std::vector<EventArc>& eventArcs() const { return _event_arcs; }

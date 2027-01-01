@@ -139,6 +139,7 @@ set(SOURCE_FILES
     online_fct_predictor.cpp
     gra_static_graph.cpp
     traffic_plan.cpp
+    traffic_planner.cpp
     measured_work.cpp
     gra_execution_progress.cpp
     gra_goal_graph.cpp
@@ -167,6 +168,10 @@ if (ENABLE_TESTS OR ENABLE_NETWORK_DECISION_TESTS)
     target_link_libraries(traffic_plan_test PRIVATE htsim_dc htsim htsim_dc htsim)
     add_test(NAME traffic_plan_test COMMAND traffic_plan_test)
     set_tests_properties(traffic_plan_test PROPERTIES TIMEOUT 30)
+    add_executable(traffic_planner_test traffic_planner_test.cpp)
+    target_link_libraries(traffic_planner_test PRIVATE htsim_dc htsim htsim_dc htsim)
+    add_test(NAME traffic_planner_test COMMAND traffic_planner_test)
+    set_tests_properties(traffic_planner_test PROPERTIES TIMEOUT 30)
     add_executable(measured_work_test measured_work_test.cpp)
     target_link_libraries(measured_work_test PRIVATE htsim_dc htsim htsim_dc htsim)
     add_test(NAME measured_work_test COMMAND measured_work_test)

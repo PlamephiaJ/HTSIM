@@ -114,10 +114,18 @@ private:
     struct Way { uint32_t path_id; std::vector<BaseQueue*> queues; uint32_t hops; mem_b delay; std::vector<const BaseQueue*> others; };
     std::unordered_map<uint32_t, std::vector<Way>> _ways; // by destination switch, the minimal way first
     const std::vector<Way>& waysTo(uint32_t dst_switch);
-    // routing.traffic_plan: bytes sent so far, resent ones again, by destination switch and in the order of waysTo(). One
-    // account for all flows, as the plan is for all of them: with one per flow, each flow may exceed a share by as much
-    // as a queue holds, always on the same ways, and that adds up without limit.
-    std::unordered_map<uint32_t, std::vector<uint64_t>> _sent_by_way;
+    // routing.traffic_plan: what was sent beyond the shares, resent bytes again, by destination switch and in the order of
+    // waysTo(). One account for all flows, as the plan is for all of them: with one per flow, each flow may exceed a share
+    // by as much as a queue holds, always on the same ways, and that adds up without limit. For the same reason the
+    // account goes on when the plan changes: what was beyond the last plan is kept, only new bytes count with the new one.
+    struct Account {
+        std::shared_ptr<const std::vector<double>> shares;
+        std::vector<uint64_t> sent;  // with these shares
+        std::vector<double> beyond;  // before
+        uint64_t total() const;
+        void follow(const std::shared_ptr<const std::vector<double>>& next);
+    };
+    std::unordered_map<uint32_t, Account> _accounts;
     // routing.dag_ways: the way on which `bytes` more bytes of the packet's flow arrive first, and when that is
     // in ns; `only`: that of this path label.
     struct Arrival { long double time; const Way* way; };

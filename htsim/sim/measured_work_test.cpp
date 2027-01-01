@@ -3,6 +3,7 @@
 #endif
 
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 
@@ -71,13 +72,18 @@ int main() {
     assert(!turns.completed({0, 0}, 0, 2 * us - 1000) && !turns.completed({0, 1}, 1000, 2 * us));
     assert(!turns.completed({0, 10}, 2 * us, 3 * us) && turns.version() == 0);
 
-    // Of three kinds, one 1.3 and one twice as slow as the fastest: only the last one differs enough.
+    // Of three kinds, one 1.3 and one twice as slow as the fastest: the last one differs enough for an update, and then
+    // every kind counts with what was measured.
     G::Dag three{0, {}};
     for (uint32_t kind = 0; kind < 3; ++kind)
         three.nodes.push_back({G::Type::COMM, kind, 25000, {}, kind, {}, 2 * kind, 2 * kind + 1});
     MeasuredWork levels(G::build({three}, bps, G::Work::NIC), bps, 0.4);
     assert(!levels.completed({0, 0}, 0, us) && !levels.completed({0, 1}, 0, us + us * 3 / 10) && levels.completed({0, 2}, 0, 2 * us));
-    assert((levels.slowdowns() == std::vector<double>{1, 1, 2}));
+    assert(levels.slowdowns()[0] == 1 && levels.slowdowns()[2] == 2 && std::fabs(levels.slowdowns()[1] - 1.3) < 1e-9);
+    // Kinds that are nearly equal stay nearly equal: 1.39 and 1.41 times the fastest.
+    MeasuredWork close(G::build({three}, bps, G::Work::NIC), bps, 0.4);
+    assert(!close.completed({0, 0}, 0, us) && !close.completed({0, 1}, 0, us * 139 / 100) && close.completed({0, 2}, 0, us * 141 / 100));
+    assert(close.slowdowns()[2] / close.slowdowns()[1] < 1.02);
 
     assert(rejects([&] { MeasuredWork(graph, bps, 0); }));
     auto unnamed = graph->dags().at(0);

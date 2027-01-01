@@ -109,6 +109,8 @@ MessageletConfig MessageletConfig::loadFromFile(const std::string& filename) {
     readOptional(tree, "routing.live_hops", config.routing.live_hops, filename);
     readOptional(tree, "routing.live_queue", config.routing.live_queue, filename);
     readOptional(tree, "routing.traffic_plan", config.routing.traffic_plan, filename);
+    readOptional(tree, "routing.plan_scope", config.routing.plan_scope, filename);
+    readOptional(tree, "routing.plan_delay_us", config.routing.plan_delay_us, filename);
     readOptional(tree, "logging.trace_decisions", config.logging.trace_decisions, filename);
     if (tree.get_child_optional("logging.gra_events")) {
         bool gra_events = false;
@@ -209,6 +211,10 @@ void MessageletConfig::validate() const {
         throw std::invalid_argument("routing.live_queue must be ahead, or whole with live_packets");
     if (routing.traffic_plan && (!routing.liveAll() || runtime.granularity != Granularity::Flow))
         throw std::invalid_argument("routing.traffic_plan requires live_packets all and granularity flow");
+    if (routing.plan_scope != "job" && ((routing.plan_scope != "sending" && routing.plan_scope != "phase") || !routing.traffic_plan))
+        throw std::invalid_argument("routing.plan_scope must be job, or sending or phase with traffic_plan");
+    if (!(routing.plan_delay_us >= 0) || (routing.plan_delay_us > 0 && routing.plan_scope != "sending"))
+        throw std::invalid_argument("routing.plan_delay_us must not be negative and requires plan_scope sending");
     if (routing.live_packets != "none" && !routing.reroute_retransmissions)
         throw std::invalid_argument("routing.live_packets requires reroute_retransmissions");
     if (!logging.rtx_diagnosis.empty() &&

@@ -1156,6 +1156,47 @@ void checkLiveWays() {
             for (const auto& [queue, count] : planned) assert(std::abs(double(first[to][queue]) - count) <= 2 * 12); // two ways may start alike
         }
     }
+    // The account goes on when the plan changes. A flow from SW8 to SW3 begins and ends between any two flows of 5 packets
+    // from SW1 to SW3, so there are 80 plans; every way still gets what they gave it together. Forgetting the account
+    // with every plan would send all packets the minimal way, because 5 packets never outweigh the longer delay of a detour.
+    {
+        DragonflyTopology topology(COMPOSITE, 1000000, nullptr, &events);
+        topology.construct_topology(4, 2, 2);
+        using G = GraStaticGraph;
+        const uint64_t rounds = 40, packets = 5, id = 3000000;
+        std::vector<G::Node> nodes; // kind A in one stretch, kind B cut into 40 by the flows of kind C
+        for (uint64_t r = 0; r < rounds; ++r) {
+            nodes.push_back({G::Type::COMM, id + 3 * r, packets * 4096, {}, 0, {}, 4, 12, 0});
+            nodes.push_back({G::Type::COMM, id + 3 * r + 1, 90 * packets * 4096, {3 * r + 2}, 1, {}, 32, 13, 3 * r + 1});
+            nodes.push_back({G::Type::COMM, id + 3 * r + 2, 0, r + 1 < rounds ? std::vector<size_t>{3 * r + 4} : std::vector<size_t>{}, 2, {}, 32, 33, 3 * r + 2});
+        }
+        topology.initializeGraStaticGraphs({{0, nodes}});
+        topology.planTrafficOfStaticGraph(TrafficPlanner::Scope::SENDING);
+        auto& planner = *topology.trafficPlanner();
+        auto& entry = *static_cast<DragonflySwitch*>(topology.switches[1]);
+        const auto links = entry.linksTo(3);
+        std::map<const BaseQueue*, double> planned, sent; // by first queue of the way
+        for (uint64_t r = 0; r < rounds; ++r) planner.started({0, id + 3 * r});
+        for (uint64_t r = 0; r < rounds; ++r) {
+            flows.push_back(std::make_unique<PacketFlow>(nullptr));
+            for (const bool other : {true, false}) {
+                if (other) planner.started({0, id + 3 * r + 1}); else planner.ended({0, id + 3 * r + 1});
+                const auto shares = *topology.plannedShares(1, 3);
+                for (size_t w = 0; w < links.size(); ++w) planned[links[w].front()] += shares[w] * packets;
+                for (uint64_t seq = 0; seq < packets; ++seq) {
+                    Route empty;
+                    auto* p = UecDataPacket::newpkt(*flows.back(), empty, seq, 4160, UecDataPacket::DATA_PULL, 0, 12);
+                    p->set_src(4);
+                    p->set_messagelet({{0, id + 3 * r, 0}, {packets * 4096, 1}});
+                    ++sent[static_cast<const BaseQueue*>(entry.getNextHop(*p, nullptr)->at(0))];
+                    p->free();
+                }
+            }
+        }
+        assert(planner.plansMade() == 2 * rounds && planned.size() == 3);
+        for (const auto& [queue, count] : planned) assert(std::abs(sent[queue] - count) <= 2 * 12);
+        assert(sent[topology.queues_switch_switch[1][0]] < 0.75 * 2 * rounds * packets); // not all of them minimal
+    }
     const auto invalid = [&](auto change) {
         auto changed = config;
         change(changed);
@@ -1164,6 +1205,11 @@ void checkLiveWays() {
     };
     assert(!invalid([](auto&) {}));
     assert(invalid([](auto& c) { c.routing.live_packets = "retransmissions"; })); // the plan needs every packet
+    assert(!invalid([](auto& c) { c.routing.plan_scope = "sending"; c.routing.plan_delay_us = 5; }));
+    assert(!invalid([](auto& c) { c.routing.plan_scope = "phase"; }) && invalid([](auto& c) { c.routing.plan_scope = "x"; }));
+    assert(invalid([](auto& c) { c.routing.plan_scope = "sending"; c.routing.traffic_plan = false; }));
+    assert(invalid([](auto& c) { c.routing.plan_delay_us = 5; }));
+    assert(invalid([](auto& c) { c.routing.plan_scope = "sending"; c.routing.plan_delay_us = -1; }));
     assert(invalid([](auto& c) { c.runtime.granularity = MessageletConfig::Granularity::Packet; }));
     assert(invalid([](auto& c) { c.routing.live_queue = "x"; }));
     assert(invalid([](auto& c) { c.routing.traffic_plan = false; c.routing.live_packets = "none"; })); // "whole" alone

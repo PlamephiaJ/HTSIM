@@ -1,6 +1,7 @@
 #include "gra_static_graph.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -446,6 +447,133 @@ std::map<GraStaticGraph::FlowKey, uint64_t> GraStaticGraph::nicWork(const std::v
             downstream[*it] = std::max(downstream[*it], checkedAdd(edge.cost, downstream[edge.target]));
     DTable result;
     workWithNics(dag, expanded, downstream, slower, result);
+    return result;
+}
+
+std::vector<size_t> GraStaticGraph::kinds(const Dag& dag) {
+    using Pairs = std::set<std::pair<uint32_t, uint32_t>>;
+    std::map<uint64_t, Pairs> pairs; // by collective
+    for (const auto& node : dag.nodes)
+        if (node.type == Type::COMM) {
+            if (!node.collective_id) throw std::invalid_argument("Kinds of communication require collective_id metadata");
+            pairs[*node.collective_id].emplace(node.src_nic, node.dst_nic);
+        }
+    std::map<Pairs, size_t> kinds;
+    std::map<uint64_t, size_t> kind_of;
+    for (const auto& [collective, links] : pairs) kind_of[collective] = kinds.emplace(links, kinds.size()).first->second;
+    std::vector<size_t> result;
+    for (const auto& node : dag.nodes)
+        result.push_back(node.type == Type::COMM ? kind_of.at(*node.collective_id) : none);
+    return result;
+}
+
+// Follows all paths at once. For every kind the state after an event is 0: nothing of it yet; 2n + 1: its stretch n;
+// 2n + 2: something of another kind had to end after its stretch n, so whatever it sends next is a new stretch.
+std::vector<size_t> GraStaticGraph::stretches(const std::vector<size_t>& kinds) const {
+    if (_dags.size() != 1) throw std::invalid_argument("Stretches of communication support a single DAG");
+    const auto& dag = _dags.begin()->second;
+    if (kinds.size() != dag.nodes.size()) throw std::invalid_argument("One kind per GRA node expected");
+    size_t count = 0;
+    for (const auto kind : kinds) if (kind != none) count = std::max(count, kind + 1);
+    const auto expanded = expand(dag, _bps, {}, nullptr);
+    std::vector<size_t> ending(expanded.edges.size(), none); // the flow that ends with an event
+    for (size_t v = 0; v < dag.nodes.size(); ++v)
+        if (kinds[v] != none) {
+            if (!dag.nodes[v].collective_instance_id)
+                throw std::invalid_argument("Stretches of communication require collective_instance_id metadata");
+            ending[expanded.events[v].finish] = v;
+        }
+    std::vector<std::vector<uint32_t>> states(expanded.edges.size()); // kept only while they are needed
+    std::map<std::pair<size_t, uint64_t>, size_t> last; // number of the last stretch by kind and collective
+    for (const auto event : expanded.order) {
+        auto state = std::move(states[event]);
+        states[event] = {};
+        state.resize(count);
+        if (const auto v = ending[event]; v != none) {
+            for (size_t kind = 0; kind < count; ++kind)
+                if (kind == kinds[v] ? state[kind] % 2 == 0 : state[kind] % 2 == 1) ++state[kind];
+            auto& stretch = last[{kinds[v], *dag.nodes[v].collective_instance_id}];
+            stretch = std::max<size_t>(stretch, state[kinds[v]] / 2);
+        }
+        for (const auto& edge : expanded.edges[event]) {
+            auto& next = states[edge.target];
+            next.resize(count);
+            for (size_t kind = 0; kind < count; ++kind) next[kind] = std::max(next[kind], state[kind]);
+        }
+    }
+    std::map<std::pair<size_t, size_t>, size_t> numbers; // by kind and stretch of the kind
+    std::vector<size_t> result(dag.nodes.size(), none);
+    for (size_t v = 0; v < dag.nodes.size(); ++v)
+        if (kinds[v] != none)
+            result[v] = numbers.emplace(std::make_pair(kinds[v], last.at({kinds[v], *dag.nodes[v].collective_instance_id})),
+                                        numbers.size()).first->second;
+    return result;
+}
+
+std::vector<std::vector<bool>> GraStaticGraph::together(const std::vector<size_t>& stretches) const {
+    if (_dags.size() != 1) throw std::invalid_argument("Stretches of communication support a single DAG");
+    const auto& dag = _dags.begin()->second;
+    if (stretches.size() != dag.nodes.size()) throw std::invalid_argument("One stretch per GRA node expected");
+    size_t count = 0;
+    for (const auto stretch : stretches) if (stretch != none) count = std::max(count, stretch + 1);
+    const auto expanded = expand(dag, _bps, {}, nullptr);
+    const auto &edges = expanded.edges;
+    const auto &order = expanded.order;
+    std::vector<std::vector<size_t>> flows(count);
+    std::vector<size_t> starting(edges.size(), none); // the stretch of the flow that starts with an event
+    for (size_t v = 0; v < dag.nodes.size(); ++v)
+        if (stretches[v] != none) {
+            flows[stretches[v]].push_back(v);
+            starting[expanded.events[v].start] = stretches[v];
+        }
+    using Bits = std::array<uint64_t, 8>; // of 512 stretches or flows at once
+    constexpr size_t width = 512;
+    const auto bit = [](size_t i) { return uint64_t{1} << i % 64; };
+    // Whoever waits for the last flows of a stretch waits for all of it. Of the last flows, one is enough for all that
+    // release the same events; most of them end in a common join.
+    std::vector<std::pair<size_t, size_t>> last; // stretch, event
+    for (size_t begin = 0; begin < count; begin += width) {
+        const size_t end = std::min(count, begin + width);
+        std::vector<Bits> more(edges.size()); // which stretches still send after an event
+        for (auto it = order.rbegin(); it != order.rend(); ++it)
+            for (const auto& edge : edges[*it]) {
+                for (size_t i = 0; i < width / 64; ++i) more[*it][i] |= more[edge.target][i];
+                if (const auto s = starting[edge.target]; s >= begin && s < end)
+                    more[*it][(s - begin) / 64] |= bit(s - begin);
+            }
+        for (size_t s = begin; s < end; ++s) {
+            std::map<std::set<size_t>, size_t> releases;
+            for (const auto v : flows[s]) {
+                auto event = expanded.events[v].finish;
+                if (more[event][(s - begin) / 64] & bit(s - begin)) continue;
+                while (edges[event].size() == 1 && starting[event] == none) event = edges[event].front().target;
+                std::set<size_t> targets;
+                if (starting[event] != none) targets.insert(event);
+                else for (const auto& edge : edges[event]) targets.insert(edge.target);
+                releases.emplace(std::move(targets), event);
+            }
+            for (const auto& [targets, event] : releases) last.emplace_back(s, event);
+        }
+    }
+    std::vector<std::vector<bool>> result(count, std::vector<bool>(count, true));
+    std::vector<std::vector<bool>> after(count, std::vector<bool>(count, true)); // all of [t] waits for all of [s]
+    for (size_t begin = 0; begin < last.size(); begin += width) {
+        const size_t end = std::min(last.size(), begin + width);
+        std::vector<Bits> reached(edges.size()); // from which of the last flows
+        for (size_t i = begin; i < end; ++i) reached[last[i].second][(i - begin) / 64] |= bit(i - begin);
+        std::vector<Bits> missed(count); // for which of them some flow of a stretch does not wait
+        for (const auto event : order) {
+            for (size_t i = 0; i < width / 64; ++i) {
+                if (starting[event] != none) missed[starting[event]][i] |= ~reached[event][i];
+                if (reached[event][i]) for (const auto& edge : edges[event]) reached[edge.target][i] |= reached[event][i];
+            }
+        }
+        for (size_t i = begin; i < end; ++i)
+            for (size_t t = 0; t < count; ++t)
+                if (missed[t][(i - begin) / 64] & bit(i - begin)) after[last[i].first][t] = false;
+    }
+    for (size_t s = 0; s < count; ++s)
+        for (size_t t = 0; t < count; ++t) if (s != t && after[s][t]) result[s][t] = result[t][s] = false;
     return result;
 }
 

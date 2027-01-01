@@ -9,18 +9,17 @@
 #include "gra_static_graph.h"
 
 // The work after every flow (GraStaticGraph::workAfter() with Work::NIC) corrected by the execution progress: a flow
-// counts for as long as its kind of communication really takes. A kind is a set of (sender, receiver) pairs, so all
-// collectives that connect the same NICs in the same way are one kind, like the gradient ring of one pipeline stage.
+// counts for as long as its kind of communication (GraStaticGraph::kinds) really takes.
 //
 // The static graph assumes a network without contention and cannot see that one kind is slowed down by its placement or
 // by others. That kind has more work left than the graph says. As long as the measured speeds of all kinds are alike,
 // the static order stays untouched: scores of different moments share the queues, so every change costs a little, and
-// small differences are noise.
+// small differences are noise. After a clear change all kinds count with what was measured.
 //
 // Knows what the GRA knows: which flows have ended and when. Hosts do not have this. A single DAG only.
 class MeasuredWork {
 public:
-    // evidence: kinds whose slowdowns differ by less than this part count as equal, e.g. 0.4 = 40%.
+    // evidence: the slowdowns in use are replaced when one of them is off by more than this part, e.g. 0.4 = 40%.
     MeasuredWork(std::shared_ptr<const GraStaticGraph> graph, uint64_t bps, double evidence);
 
     // Flows in the order in which they end. True if this changed the work after some flows.

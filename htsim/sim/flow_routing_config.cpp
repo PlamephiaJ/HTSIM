@@ -65,6 +65,8 @@ FlowRoutingConfig FlowRoutingConfig::loadFromFile(const std::string& filename, b
                 entry.collective_id = number(row, "collective_id");
             if (metadata && row.get_optional<std::string>("comm_position"))
                 entry.comm_position = number(row, "comm_position");
+            if (metadata && row.get_optional<std::string>("collective_instance_id"))
+                entry.collective_instance_id = number(row, "collective_instance_id");
             if (!config.rank_dags.empty()) {
                 const auto& ranks = config.rank_dags;
                 if (entry.src >= ranks.size() || entry.dst >= ranks.size() || ranks[entry.src] != ranks[entry.dst] ||

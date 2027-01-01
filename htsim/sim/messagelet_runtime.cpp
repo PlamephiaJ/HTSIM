@@ -174,6 +174,10 @@ void MessageletRuntime::reportNetworkFlowCompletion(const UecSrc& source, uint64
         if (!state.has_flow_id) throw std::logic_error("Measured flow has no DAG flow identity");
         _measured_work->completed({state.dag_id, state.flow_id}, source.firstSentTime(), end_ps);
     }
+    if (auto* planner = _goal_runtime.getDragonflyTopology()->trafficPlanner()) {
+        const auto& state = flowState(source);
+        planner->ended({state.dag_id, state.flow_id});
+    }
     if (!_fct_predictor) return;
     // UecSrc allocation/transport IDs are deliberately not used as DAG IDs.
     const auto& state = flowState(source);
@@ -314,7 +318,12 @@ void MessageletRuntime::initializeGoalGraph(const Parser& parser) {
         _config.scheduling.static_work == "nic" ? GraStaticGraph::Work::NIC : GraStaticGraph::Work::PATH);
     else topology->initializeGraStaticGraphs(partitionGraGoalDag(std::move(graph.dag), rank_dags), share_progress);
     if (_config.scheduling.priority_dequeue) topology->enablePriorityDequeue();
-    if (_config.routing.traffic_plan) topology->planTrafficOfStaticGraph();
+    if (_config.routing.traffic_plan) {
+        using Scope = TrafficPlanner::Scope;
+        const auto& scope = _config.routing.plan_scope;
+        topology->planTrafficOfStaticGraph(scope == "sending" ? Scope::SENDING : scope == "phase" ? Scope::PHASE : Scope::JOB,
+                                           timeFromUs(_config.routing.plan_delay_us));
+    }
     if (_config.scheduling.speed_evidence > 0) _measured_work = topology->measureWork(_config.scheduling.speed_evidence);
     if (_config.routing.soft_claim.enabled ||
         (_config.scheduling.priority_dequeue && _config.scheduling.strategyPriority())) {
@@ -622,6 +631,8 @@ void MessageletRuntime::registerFlow(UecSrc& source,
         throw std::logic_error("UecSrc is already registered with the messagelet runtime");
     }
     reportMessageletReady(source, 0); // GOAL has satisfied SEND dependencies
+    if (auto* planner = _goal_runtime.getDragonflyTopology()->trafficPlanner())
+        planner->started({dag_id, mutableFlowState(source).flow_id});
 }
 
 MessageletRuntime::RouteInfo MessageletRuntime::minimumRoute(uint32_t from, uint32_t to) const {
